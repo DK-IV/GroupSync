@@ -60,8 +60,8 @@ export default function SettingsPage() {
 
           setSuccess(true);
           setTimeout(() => setSuccess(false), 3000);
-      } catch (err: any) {
-          setError(err.message || "Failed to update profile");
+      } catch (err: unknown) {
+          setError(err instanceof Error ? err.message : "Failed to update profile");
       } finally {
           setSaving(false);
       }

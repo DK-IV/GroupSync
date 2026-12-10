@@ -1,48 +1,94 @@
-import { NextResponse } from 'next/server';
+import { NextResponse } from "next/server";
+import { isPrivateOrReservedHost, sanitizeHttpUrl } from "@/utils/urlSafety";
+
+const MAX_URL_LENGTH = 2048;
+const FETCH_TIMEOUT_MS = 8000;
+
+function truncateText(val: unknown, maxLen: number): string | undefined {
+  if (typeof val !== "string") return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 3)}...` : trimmed;
+}
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
-  const targetUrl = searchParams.get('url');
+  const rawUrl = searchParams.get("url")?.trim();
 
-  if (!targetUrl) {
+  if (!rawUrl) {
     return NextResponse.json({ error: 'Missing "url" parameter' }, { status: 400 });
   }
 
+  if (rawUrl.length > MAX_URL_LENGTH) {
+    return NextResponse.json({ error: "URL exceeds maximum allowed length" }, { status: 400 });
+  }
+
+  let parsed: URL;
   try {
-    // 1. YouTube Bypass (Direct YT Oembed blocks Node IPv6 natively sometimes, using noembed)
-    if (targetUrl.includes('youtube.com') || targetUrl.includes('youtu.be')) {
-        const ytRes = await fetch(`https://noembed.com/embed?url=${encodeURIComponent(targetUrl)}`);
-        if (ytRes.ok) {
-            const ytData = await ytRes.json();
-            if (ytData.error) throw new Error(ytData.error);
-            return NextResponse.json({
-                title: ytData.title,
-                description: "YouTube Video",
-                image_url: ytData.thumbnail_url,
-                provider_name: "YouTube",
-                url: targetUrl
-            });
+    parsed = new URL(rawUrl);
+  } catch {
+    return NextResponse.json({ error: "Invalid URL format" }, { status: 400 });
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return NextResponse.json({ error: "Only HTTP and HTTPS URLs are supported" }, { status: 400 });
+  }
+
+  if (parsed.username || parsed.password || isPrivateOrReservedHost(parsed.hostname)) {
+    return NextResponse.json({ error: "URL host is not allowed" }, { status: 400 });
+  }
+
+  const normalizedUrl = parsed.toString();
+  const host = parsed.hostname.toLowerCase();
+  const isYouTube =
+    host === "youtu.be" || host === "youtube.com" || host.endsWith(".youtube.com");
+
+  try {
+    // 1. YouTube oEmbed via noembed using strict hostname matching
+    if (isYouTube) {
+      const ytRes = await fetch(
+        `https://noembed.com/embed?url=${encodeURIComponent(normalizedUrl)}`,
+        { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) }
+      );
+      if (ytRes.ok) {
+        const ytData = await ytRes.json();
+        if (!ytData.error) {
+          return NextResponse.json({
+            title: truncateText(ytData.title, 300) || "YouTube Video",
+            description: "YouTube Video",
+            image_url: sanitizeHttpUrl(ytData.thumbnail_url),
+            provider_name: "YouTube",
+            url: normalizedUrl,
+          });
         }
+      }
     }
 
-    // 2. Generic Fallback
-    const microlinkApi = `https://api.microlink.io?url=${encodeURIComponent(targetUrl)}`;
-    
-    const response = await fetch(microlinkApi);
+    // 2. Generic Fallback via Microlink
+    const microlinkApi = `https://api.microlink.io?url=${encodeURIComponent(normalizedUrl)}`;
+    const response = await fetch(microlinkApi, {
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+
+    if (!response.ok) {
+      return NextResponse.json({ error: "Unable to unfurl the provided URL" }, { status: 502 });
+    }
+
     const data = await response.json();
 
-    if (data.status === 'success') {
+    if (data.status === "success" && data.data) {
       return NextResponse.json({
-        title: data.data.title,
-        description: data.data.description,
-        image_url: data.data.image?.url,
-        provider_name: data.data.publisher,
-        url: data.data.url
+        title: truncateText(data.data.title, 300),
+        description: truncateText(data.data.description, 1000),
+        image_url: sanitizeHttpUrl(data.data.image?.url),
+        provider_name: truncateText(data.data.publisher, 100),
+        url: sanitizeHttpUrl(data.data.url) || normalizedUrl,
       });
-    } else {
-      return NextResponse.json({ error: 'Failed to unfurl URL' }, { status: 500 });
     }
-  } catch (error: any) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+
+    return NextResponse.json({ error: "Unable to unfurl the provided URL" }, { status: 502 });
+  } catch (error) {
+    console.error("Error unfurling URL:", error);
+    return NextResponse.json({ error: "Unable to unfurl the provided URL" }, { status: 502 });
   }
 }

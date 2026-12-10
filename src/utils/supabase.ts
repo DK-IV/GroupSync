@@ -1,15 +1,21 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient } from "@supabase/supabase-js";
 
-// Retrieve environment variables for Supabase connection. 
-// The '!' tells TypeScript we guarantee these are defined.
-const supabaseUrl = typeof process !== 'undefined' && process.env.NEXT_PUBLIC_SUPABASE_URL 
-  ? process.env.NEXT_PUBLIC_SUPABASE_URL 
-  : '';
-  
-const supabaseAnonKey = typeof process !== 'undefined' && process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY 
-  ? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY 
-  : '';
+const rawUrl =
+  typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_URL : undefined;
+const rawAnonKey =
+  typeof process !== "undefined" ? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY : undefined;
 
-// Initialize and export the single shared Supabase client instance.
-// This allows any component to import 'supabase' to query the db or trigger auth.
+export const isSupabaseConfigured = Boolean(rawUrl && rawAnonKey);
+
+if (typeof window !== "undefined" && !isSupabaseConfigured) {
+  console.warn(
+    "GroupSync setup warning: Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_ANON_KEY in .env.local."
+  );
+}
+
+// Provide safe placeholder values so static prerendering during `next build` does not throw
+// when environment variables are absent in build-only environments.
+const supabaseUrl = rawUrl || "https://placeholder.supabase.co";
+const supabaseAnonKey = rawAnonKey || "placeholder-anon-key";
+
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
