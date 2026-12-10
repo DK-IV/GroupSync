@@ -1,21 +1,39 @@
 "use client";
 
-import { useEffect, useState, useMemo, useRef, useCallback } from "react";
+import {
+  useEffect,
+  useState,
+  useMemo,
+  useRef,
+  useCallback,
+  useSyncExternalStore,
+} from "react";
 import { supabase } from "@/utils/supabase";
-import type { BlockStatus } from "@/types/groupsync";
-import { Calendar, RefreshCw, X, Clock, Lock } from "lucide-react";
+import { formatAppError } from "@/utils/errorMessages";
+import { useToast } from "@/components/ToastProvider";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { CalendarContentSkeleton } from "@/components/TerminalSkeletons";
+import type { BlockStatus, PermissionLevel } from "@/types/groupsync";
+import {
+  Calendar,
+  RefreshCw,
+  X,
+  Clock,
+  Lock,
+  ChevronLeft,
+  ChevronRight,
+  Plus,
+  AlertCircle,
+  CloudOff,
+  Info,
+} from "lucide-react";
 
-// --- Time Constants & Helpers ---
 const PIXELS_PER_HOUR = 60;
 const PIXELS_PER_MIN = PIXELS_PER_HOUR / 60;
 const SNAP_MINS = 15;
 const SNAP_PIXELS = SNAP_MINS * PIXELS_PER_MIN;
 
-const COLOR_MAP = {
-  green: "var(--neon-lime, #86efac)",
-  orange: "var(--neon-amber, #fbbf24)",
-  red: "var(--neon-red, #fb7185)",
-};
+const emptySubscribe = () => () => {};
 
 const getNext7Days = () => {
   const days = [];
@@ -37,11 +55,26 @@ const formatObjToIsoDate = (d: Date) => {
 const formatTimeRange = (startMins: number, endMins: number) => {
   const parse = (m: number) => {
     const clamped = Math.max(0, Math.min(1440, m));
-    const h = Math.floor(clamped / 60).toString().padStart(2, "0");
+    const h = Math.floor(clamped / 60)
+      .toString()
+      .padStart(2, "0");
     const min = (clamped % 60).toString().padStart(2, "0");
     return `${h}:${min}`;
   };
   return `${parse(startMins)} – ${parse(endMins)}`;
+};
+
+const formatHour12 = (hour24: number) => {
+  const suffix = hour24 >= 12 ? "PM" : "AM";
+  const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  return `${h12}:00 ${suffix}`;
+};
+
+const getInitials = (name: string) => {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 };
 
 type RawBlock = {
@@ -53,6 +86,13 @@ type RawBlock = {
   participant_id: string;
   is_local?: boolean;
   user_name: string;
+};
+
+type RosterMember = {
+  id: string;
+  user_id: string | null;
+  display_name: string;
+  is_guest: boolean;
 };
 
 type BlockMap = Record<
@@ -73,15 +113,36 @@ export default function CommunalCalendar({
   startDate,
   endDate,
   canEdit = true,
+  isHost = false,
+  hostId,
+  roomPermission = "full_edit",
+  onPermissionModeChange,
 }: {
   eventId: string;
   participantId: string;
   startDate?: string;
   endDate?: string;
   canEdit?: boolean;
+  isHost?: boolean;
+  hostId?: string;
+  roomPermission?: PermissionLevel;
+  onPermissionModeChange?: (perm: PermissionLevel) => void;
 }) {
-  // Pagination
+  const { toast } = useToast();
+  const [loading, setLoading] = useState(true);
   const [currentWeekOffset, setCurrentWeekOffset] = useState(0);
+  const [activeBrush, setActiveBrush] = useState<BlockStatus>("green");
+  const [dismissedEmptyHint, setDismissedEmptyHint] = useState(false);
+
+  const utcOffsetLabel = useSyncExternalStore(
+    emptySubscribe,
+    () => {
+      const offsetMins = -new Date().getTimezoneOffset();
+      const hrs = Math.trunc(offsetMins / 60);
+      return `UTC${hrs >= 0 ? `+${hrs}` : hrs}`;
+    },
+    () => "UTC"
+  );
 
   // Generate Days limit 7
   const days = useMemo(() => {
@@ -160,6 +221,7 @@ export default function CommunalCalendar({
 
   // State
   const [allBlocks, setAllBlocks] = useState<RawBlock[]>([]);
+  const [roster, setRoster] = useState<RosterMember[]>([]);
   const [localUserName, setLocalUserName] = useState("You");
 
   // Modal State
@@ -170,10 +232,17 @@ export default function CommunalCalendar({
   const [modalEnd, setModalEnd] = useState("");
   const [modalColor, setModalColor] = useState<BlockStatus>("green");
   const [modalNote, setModalNote] = useState("");
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const [isSaving, setIsSaving] = useState(false);
   const [isSyncingGoogle, setIsSyncingGoogle] = useState(false);
   const [syncPrivacyPromptOpen, setSyncPrivacyPromptOpen] = useState(false);
+  const [gcalLinkPromptOpen, setGcalLinkPromptOpen] = useState(false);
+  const [gcalLinkLoading, setGcalLinkLoading] = useState(false);
+  const [gcalErrorModal, setGcalErrorModal] = useState<{
+    code: string;
+    message: string;
+  } | null>(null);
 
   const gridRef = useRef<HTMLDivElement>(null);
   const ghostRef = useRef<HTMLDivElement | null>(null);
@@ -184,67 +253,91 @@ export default function CommunalCalendar({
   const [agendaStart, setAgendaStart] = useState<string | null>(null);
   const [agendaEnd, setAgendaEnd] = useState<string | null>(null);
 
-  // Scroll to 7 AM on mount
   useEffect(() => {
-    if (gridRef.current) {
-      gridRef.current.scrollTop = 7 * PIXELS_PER_HOUR;
+    if (!loading && gridRef.current) {
+      gridRef.current.scrollTop = 8 * PIXELS_PER_HOUR;
     }
-  }, []);
+  }, [loading]);
 
   const fetchCalendarData = useCallback(async () => {
-    const { data: evData } = await supabase
-      .from("events")
-      .select("agenda_date, agenda_start_time, agenda_end_time")
-      .eq("id", eventId)
-      .maybeSingle();
+    try {
+      const { data: evData } = await supabase
+        .from("events")
+        .select("agenda_date, agenda_start_time, agenda_end_time")
+        .eq("id", eventId)
+        .maybeSingle();
 
-    if (evData) {
-      setAgendaDate(evData.agenda_date);
-      setAgendaStart(evData.agenda_start_time || "");
-      setAgendaEnd(evData.agenda_end_time || "");
-    }
+      if (evData) {
+        setAgendaDate(evData.agenda_date);
+        setAgendaStart(evData.agenda_start_time || "");
+        setAgendaEnd(evData.agenda_end_time || "");
+      }
 
-    const { data: me } = await supabase
-      .from("participants")
-      .select("guest_name, users(display_name)")
-      .eq("id", participantId)
-      .maybeSingle();
+      const { data: rosterData } = await supabase
+        .from("participants")
+        .select("id, user_id, guest_name, users(display_name)")
+        .eq("event_id", eventId)
+        .order("joined_at", { ascending: true });
 
-    const meUser = me?.users as { display_name?: string } | { display_name?: string }[] | null;
-    const myJoinedName = Array.isArray(meUser) ? meUser[0]?.display_name : meUser?.display_name;
-    const myName = myJoinedName || me?.guest_name || "You";
-    setLocalUserName(`${myName} (You)`);
+      let myName = "You";
+      if (rosterData) {
+        const mappedRoster: RosterMember[] = rosterData.map((r) => {
+          const u = r.users as { display_name?: string } | { display_name?: string }[] | null;
+          const uName = Array.isArray(u) ? u[0]?.display_name : u?.display_name;
+          const name = uName || r.guest_name || "Participant";
+          if (r.id === participantId) myName = name;
+          return {
+            id: r.id,
+            user_id: r.user_id,
+            display_name: name,
+            is_guest: Boolean(r.guest_name && !uName),
+          };
+        });
+        setRoster(mappedRoster);
+        setLocalUserName(`${myName} (You)`);
+      }
 
-    const { data: blocks } = await supabase
-      .from("calendar_blocks")
-      .select("*, participants(guest_name, users(display_name))")
-      .eq("event_id", eventId);
+      const { data: blocks, error: blocksErr } = await supabase
+        .from("calendar_blocks")
+        .select("*, participants(guest_name, users(display_name))")
+        .eq("event_id", eventId);
 
-    if (blocks) {
-      const formatted: RawBlock[] = blocks.map((b) => {
-        const p = b.participants as
-          | { guest_name?: string; users?: { display_name?: string } | { display_name?: string }[] }
-          | null;
-        const pUser = p?.users;
-        const pDisplay = Array.isArray(pUser) ? pUser[0]?.display_name : pUser?.display_name;
-        const displayName = pDisplay || p?.guest_name || "Unknown";
+      if (blocksErr) throw blocksErr;
 
-        return {
-          id: b.id,
-          start_time: b.start_time,
-          end_time: b.end_time,
-          status_color: b.status_color as BlockStatus,
-          custom_note: b.custom_note || "",
-          participant_id: b.participant_id,
-          is_local: b.participant_id === participantId,
-          user_name: b.participant_id === participantId ? `${myName} (You)` : displayName,
-        };
+      if (blocks) {
+        const formatted: RawBlock[] = blocks.map((b) => {
+          const p = b.participants as
+            | { guest_name?: string; users?: { display_name?: string } | { display_name?: string }[] }
+            | null;
+          const pUser = p?.users;
+          const pDisplay = Array.isArray(pUser) ? pUser[0]?.display_name : pUser?.display_name;
+          const displayName = pDisplay || p?.guest_name || "Unknown";
+
+          return {
+            id: b.id,
+            start_time: b.start_time,
+            end_time: b.end_time,
+            status_color: b.status_color as BlockStatus,
+            custom_note: b.custom_note || "",
+            participant_id: b.participant_id,
+            is_local: b.participant_id === participantId,
+            user_name: b.participant_id === participantId ? `${myName} (You)` : displayName,
+          };
+        });
+        setAllBlocks(formatted);
+      }
+    } catch (err) {
+      toast({
+        variant: "error",
+        code: "CALENDAR_LOAD_ERROR",
+        title: "Could not refresh calendar",
+        description: formatAppError(err),
       });
-      setAllBlocks(formatted);
+    } finally {
+      setLoading(false);
     }
-  }, [eventId, participantId]);
+  }, [eventId, participantId, toast]);
 
-  // Fetch DB & Realtime Sync
   useEffect(() => {
     void Promise.resolve().then(() => fetchCalendarData());
 
@@ -253,6 +346,13 @@ export default function CommunalCalendar({
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "calendar_blocks", filter: `event_id=eq.${eventId}` },
+        () => {
+          fetchCalendarData();
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "participants", filter: `event_id=eq.${eventId}` },
         () => {
           fetchCalendarData();
         }
@@ -270,6 +370,109 @@ export default function CommunalCalendar({
       supabase.removeChannel(channel);
     };
   }, [eventId, fetchCalendarData]);
+
+  // --- Best Time Calculator ---
+  const optimalWindows = useMemo(() => {
+    const totalParticipants = Math.max(1, roster.length);
+    const participantIds = roster.length > 0 ? roster.map((r) => r.id) : [participantId];
+
+    type Candidate = {
+      dateIso: string;
+      dayLabel: string;
+      hour: number;
+      openCount: number;
+      negCount: number;
+      busyCount: number;
+      matchPct: number;
+      score: number;
+    };
+
+    const candidates: Candidate[] = [];
+
+    for (const d of days) {
+      const dateIso = formatObjToIsoDate(d);
+      const dayLabel = d.toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      });
+      const dayBaseMs = new Date(`${dateIso}T00:00:00`).getTime();
+
+      for (let h = 8; h <= 21; h++) {
+        const winStart = dayBaseMs + h * 3600000;
+        const winEnd = winStart + 3600000;
+
+        let openCount = 0;
+        let negCount = 0;
+        let busyCount = 0;
+        let explicitGreen = 0;
+
+        for (const pid of participantIds) {
+          const pBlocks = allBlocks.filter((b) => {
+            if (b.participant_id !== pid) return false;
+            const s = new Date(b.start_time).getTime();
+            const e = new Date(b.end_time).getTime();
+            return e > winStart && s < winEnd;
+          });
+
+          if (pBlocks.some((b) => b.status_color === "red")) {
+            busyCount++;
+          } else if (pBlocks.some((b) => b.status_color === "orange")) {
+            negCount++;
+          } else if (pBlocks.some((b) => b.status_color === "green")) {
+            openCount++;
+            explicitGreen++;
+          } else {
+            openCount++;
+          }
+        }
+
+        const rawRatio = (openCount + negCount * 0.6) / totalParticipants;
+        const matchPct = Math.round(rawRatio * 100);
+        const score = rawRatio + explicitGreen * 0.01;
+
+        candidates.push({
+          dateIso,
+          dayLabel,
+          hour: h,
+          openCount,
+          negCount,
+          busyCount,
+          matchPct,
+          score,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score || a.hour - b.hour);
+
+    const picked: Candidate[] = [];
+    const usedDays = new Set<string>();
+
+    for (const c of candidates) {
+      if (picked.length >= 3) break;
+      if (!usedDays.has(c.dateIso)) {
+        picked.push(c);
+        usedDays.add(c.dateIso);
+      }
+    }
+
+    if (picked.length < 3) {
+      for (const c of candidates) {
+        if (picked.length >= 3) break;
+        if (!picked.some((p) => p.dateIso === c.dateIso && p.hour === c.hour)) {
+          picked.push(c);
+        }
+      }
+    }
+
+    return picked;
+  }, [days, allBlocks, roster, participantId]);
+
+  const participantsWithBlocks = useMemo(
+    () => new Set(allBlocks.map((b) => b.participant_id)),
+    [allBlocks]
+  );
 
   // --- Drag Interaction Engine ---
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>, dateStr: string) => {
@@ -293,15 +496,16 @@ export default function CommunalCalendar({
       ghostRef.current = document.createElement("div");
       ghostRef.current.className = "selection-block";
       ghostRef.current.style.position = "absolute";
-      ghostRef.current.style.left = "0";
-      ghostRef.current.style.right = "0";
-      ghostRef.current.style.background = "rgba(26, 115, 232, 0.3)";
-      ghostRef.current.style.border = "1px solid #1a73e8";
+      ghostRef.current.style.left = "2px";
+      ghostRef.current.style.right = "2px";
+      ghostRef.current.style.background = "rgba(0, 20, 40, 0.14)";
+      ghostRef.current.style.border = "1px solid var(--primary)";
       ghostRef.current.style.borderRadius = "4px";
-      ghostRef.current.style.padding = "4px 8px";
-      ghostRef.current.style.fontSize = "12px";
-      ghostRef.current.style.color = "#1a73e8";
-      ghostRef.current.style.fontWeight = "500";
+      ghostRef.current.style.padding = "4px 6px";
+      ghostRef.current.style.fontSize = "11px";
+      ghostRef.current.style.fontFamily = "var(--font-mono), monospace";
+      ghostRef.current.style.color = "var(--on-surface)";
+      ghostRef.current.style.fontWeight = "600";
       ghostRef.current.style.pointerEvents = "none";
       ghostRef.current.style.zIndex = "10";
     }
@@ -319,7 +523,10 @@ export default function CommunalCalendar({
     const rect = col.getBoundingClientRect();
     const dropY = Math.max(0, Math.min(1440, e.clientY - rect.top));
 
-    dragState.current.currentY = Math.max(0, Math.min(1440, Math.round(dropY / SNAP_PIXELS) * SNAP_PIXELS));
+    dragState.current.currentY = Math.max(
+      0,
+      Math.min(1440, Math.round(dropY / SNAP_PIXELS) * SNAP_PIXELS)
+    );
 
     const top = Math.min(dragState.current.startY, dragState.current.currentY);
     const height = Math.abs(dragState.current.currentY - dragState.current.startY);
@@ -342,19 +549,22 @@ export default function CommunalCalendar({
       if (ghostRef.current) ghostRef.current.style.height = `${height}px`;
     }
 
-    if (ghostRef.current) ghostRef.current.innerHTML = `<span>${formatTimeRange(top, top + height)}</span>`;
+    if (ghostRef.current) {
+      ghostRef.current.innerHTML = `<span>${formatTimeRange(top, top + height)}</span>`;
+    }
 
     initModalNew(dragState.current.date, top, top + height);
   };
 
   const mToHM = (mins: number) => {
     const clamped = Math.max(0, Math.min(1439, Math.round(mins)));
-    const h = Math.floor(clamped / 60).toString().padStart(2, "0");
+    const h = Math.floor(clamped / 60)
+      .toString()
+      .padStart(2, "0");
     const m = (clamped % 60).toString().padStart(2, "0");
     return `${h}:${m}`;
   };
 
-  // --- Modal Configuration Flow ---
   const initModalNew = (dateStr: string, startMins: number, endMins: number) => {
     if (!canEdit) return;
     const safeStart = Math.max(0, Math.min(1425, startMins));
@@ -363,8 +573,9 @@ export default function CommunalCalendar({
     setModalDate(dateStr);
     setModalStart(mToHM(safeStart));
     setModalEnd(mToHM(safeEnd));
-    setModalColor("green");
+    setModalColor(activeBrush);
     setModalNote("");
+    setModalError(null);
     setIsModalOpen(true);
   };
 
@@ -385,11 +596,13 @@ export default function CommunalCalendar({
     setModalEnd(mToHM(Math.min(1439, bData.endMins)));
     setModalColor(bData.color);
     setModalNote(bData.note || "");
+    setModalError(null);
     setIsModalOpen(true);
   };
 
   const handleCloseModal = () => {
     setIsModalOpen(false);
+    setModalError(null);
     if (ghostRef.current) ghostRef.current.style.display = "none";
   };
 
@@ -399,16 +612,17 @@ export default function CommunalCalendar({
     return d.toISOString();
   };
 
-  // --- Core Supabase Sync ---
   const handleSaveDatabaseSync = async (blocksToSave: RawBlock[] = allBlocks) => {
     if (!canEdit) return;
     setIsSaving(true);
     try {
-      await supabase
+      const { error: delErr } = await supabase
         .from("calendar_blocks")
         .delete()
         .eq("event_id", eventId)
         .eq("participant_id", participantId);
+
+      if (delErr) throw delErr;
 
       const payload = blocksToSave
         .filter((b) => b.is_local)
@@ -427,7 +641,12 @@ export default function CommunalCalendar({
       }
       await fetchCalendarData();
     } catch (err) {
-      console.error(err);
+      toast({
+        variant: "error",
+        code: "SAVE_FAILED",
+        title: "Could not save availability",
+        description: formatAppError(err),
+      });
     } finally {
       setIsSaving(false);
     }
@@ -435,8 +654,10 @@ export default function CommunalCalendar({
 
   const handleApplyModal = () => {
     if (!canEdit) return;
+    setModalError(null);
+
     if (!modalStart || !modalEnd) {
-      alert("Please enter valid start and end times.");
+      setModalError("Please enter valid start and end times.");
       return;
     }
 
@@ -446,12 +667,12 @@ export default function CommunalCalendar({
     const endMins = eh * 60 + em;
 
     if (Number.isNaN(startMins) || Number.isNaN(endMins)) {
-      alert("Please enter valid start and end times.");
+      setModalError("Please enter valid start and end times.");
       return;
     }
 
     if (endMins <= startMins) {
-      alert("End time must be after Start time.");
+      setModalError("End time must be after start time.");
       return;
     }
 
@@ -498,6 +719,45 @@ export default function CommunalCalendar({
   };
 
   // --- Google Calendar Sync ---
+  const triggerGoogleOAuth = async () => {
+    setGcalLinkLoading(true);
+    try {
+      const {
+        data: { user },
+      } = await supabase.auth.getUser();
+      const isLinked = user?.identities?.some((id) => id.provider === "google");
+
+      if (isLinked) {
+        const { error } = await supabase.auth.signInWithOAuth({
+          provider: "google",
+          options: {
+            scopes: "https://www.googleapis.com/auth/calendar.readonly",
+            redirectTo: window.location.href,
+            queryParams: { prompt: "consent" },
+          },
+        });
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.auth.linkIdentity({
+          provider: "google",
+          options: {
+            scopes: "https://www.googleapis.com/auth/calendar.readonly",
+            redirectTo: window.location.href,
+          },
+        });
+        if (error) throw error;
+      }
+    } catch (err) {
+      toast({
+        variant: "error",
+        code: "GOOGLE_AUTH",
+        title: "Google authorization failed",
+        description: formatAppError(err),
+      });
+      setGcalLinkLoading(false);
+    }
+  };
+
   const handleSyncGoogleCalendarClick = async () => {
     if (!canEdit) return;
     try {
@@ -509,42 +769,18 @@ export default function CommunalCalendar({
 
       const providerToken = session?.provider_token;
       if (!providerToken) {
-        const wantsToLink = window.confirm(
-          "You need to securely connect your Google account to sync your calendar. Click OK to be redirected to Google for authorization."
-        );
-        if (wantsToLink) {
-          const {
-            data: { user },
-          } = await supabase.auth.getUser();
-          const isLinked = user?.identities?.some((id) => id.provider === "google");
-
-          if (isLinked) {
-            const { error } = await supabase.auth.signInWithOAuth({
-              provider: "google",
-              options: {
-                scopes: "https://www.googleapis.com/auth/calendar.readonly",
-                redirectTo: window.location.href,
-                queryParams: { prompt: "consent" },
-              },
-            });
-            if (error) alert("Failed to re-authenticate Google connection: " + error.message);
-          } else {
-            const { error } = await supabase.auth.linkIdentity({
-              provider: "google",
-              options: {
-                scopes: "https://www.googleapis.com/auth/calendar.readonly",
-                redirectTo: window.location.href,
-              },
-            });
-            if (error) alert("Failed to link Google connection: " + error.message);
-          }
-        }
+        setGcalLinkPromptOpen(true);
         return;
       }
 
       setSyncPrivacyPromptOpen(true);
     } catch (err) {
-      console.error("Failed to start sync:", err);
+      toast({
+        variant: "error",
+        code: "SESSION_ERROR",
+        title: "Unable to check Google connection",
+        description: formatAppError(err),
+      });
     }
   };
 
@@ -557,7 +793,14 @@ export default function CommunalCalendar({
         data: { session },
       } = await supabase.auth.getSession();
       const providerToken = session?.provider_token;
-      if (!providerToken) throw new Error("Missing provider token during final sync.");
+      if (!providerToken) {
+        setGcalErrorModal({
+          code: "OAUTH_SYNC_FAILED · TOKEN MISSING",
+          message:
+            "Your Google Calendar authorization token is missing or expired. Your existing painted blocks are safe—reconnect Google to refresh busy blocks.",
+        });
+        return;
+      }
 
       const fetchStart = new Date(days[0]);
       fetchStart.setHours(0, 0, 0, 0);
@@ -574,10 +817,12 @@ export default function CommunalCalendar({
       });
 
       if (!res.ok) {
-        if (res.status === 401) {
-          alert(
-            "Your Google Calendar connection has expired (1 hour limit). Please log out and log back in to sync."
-          );
+        if (res.status === 401 || res.status === 403) {
+          setGcalErrorModal({
+            code: `OAUTH_SYNC_FAILED · CODE ${res.status}`,
+            message:
+              "Your Google OAuth token expired while reading busy blocks for this date window. Your existing painted blocks are safe, but calendar import is paused until you reconnect.",
+          });
           return;
         }
         let errorDetails = "";
@@ -587,7 +832,7 @@ export default function CommunalCalendar({
         } catch {
           errorDetails = await res.text();
         }
-        throw new Error(`Google API responded with status ${res.status}: ${errorDetails}`);
+        throw new Error(`Google Calendar returned HTTP ${res.status}: ${errorDetails}`);
       }
 
       const data = await res.json();
@@ -601,7 +846,6 @@ export default function CommunalCalendar({
           : "Busy (Google Calendar)";
 
         if (ev.start.date && !ev.start.dateTime) {
-          // All-day / multi-day date-only events: parse in local midnight and split per day
           const startDay = new Date(`${ev.start.date}T00:00:00`);
           const endExclusive = ev.end?.date
             ? new Date(`${ev.end.date}T00:00:00`)
@@ -651,11 +895,15 @@ export default function CommunalCalendar({
       });
 
       if (gcalBlocks.length === 0) {
-        alert("No events found in this timeframe on your Google Calendar.");
+        toast({
+          variant: "info",
+          code: "ALL CLEAR",
+          title: "No calendar conflicts found",
+          description: "Your Google Calendar has no busy events in this timeframe.",
+        });
         return;
       }
 
-      // Deduplicate against previously synced Google Calendar blocks stored in DB
       const incomingTimeKeys = new Set(
         gcalBlocks.map(
           (g) => `${new Date(g.start_time).getTime()}-${new Date(g.end_time).getTime()}`
@@ -673,22 +921,28 @@ export default function CommunalCalendar({
 
       const newBlocks = [...preservedLocalBlocks, ...gcalBlocks];
       setAllBlocks(newBlocks);
-      handleSaveDatabaseSync(newBlocks);
+      await handleSaveDatabaseSync(newBlocks);
+      toast({
+        variant: "success",
+        code: "GCAL SYNCED",
+        title: "Google Calendar imported",
+        description: `Synced ${gcalBlocks.length} busy block(s) to the grid.`,
+      });
     } catch (err: unknown) {
-      console.error("Failed to sync GCAL:", err);
-      const msg = err instanceof Error ? err.message : "Unknown error";
-      alert("Failed to sync with Google Calendar: " + msg);
+      setGcalErrorModal({
+        code: "GCAL_SYNC_ERROR",
+        message: formatAppError(err, "Unable to sync events from Google Calendar."),
+      });
     } finally {
       setIsSyncingGoogle(false);
     }
   };
 
-  // --- Complex Visualization Logic ---
+  // --- Grid Column Renderer ---
   const renderDayColumn = (dateIso: string) => {
     const dayStartMs = new Date(`${dateIso}T00:00:00`).getTime();
     const dayEndMs = dayStartMs + 86400000;
 
-    // Collect blocks overlapping this local day [00:00, 24:00)
     const dayBlocks = allBlocks.filter((b) => {
       const bStartMs = new Date(b.start_time).getTime();
       const bEndMs = new Date(b.end_time).getTime();
@@ -725,7 +979,8 @@ export default function CommunalCalendar({
     });
 
     const visualBlocks: { key: string; startIdx: number; endIdx: number; data: BlockMap }[] = [];
-    let currentGroup: { key: string; startIdx: number; endIdx: number; data: BlockMap } | null = null;
+    let currentGroup: { key: string; startIdx: number; endIdx: number; data: BlockMap } | null =
+      null;
 
     const getSegKey = (seg: BlockMap) => {
       const arr: string[] = [];
@@ -759,22 +1014,36 @@ export default function CommunalCalendar({
     }
     if (currentGroup) visualBlocks.push(currentGroup);
 
+    const statusStyles: Record<BlockStatus, { card: string; ring: string; label: string }> = {
+      green: {
+        card: "bg-status-open-container text-on-status-open-container",
+        ring: "ring-1 ring-inset ring-status-open",
+        label: "Open",
+      },
+      orange: {
+        card: "bg-status-negotiable-container text-on-status-negotiable-container",
+        ring: "ring-1 ring-inset ring-status-negotiable",
+        label: "Flex",
+      },
+      red: {
+        card: "bg-status-busy-container text-on-status-busy-container",
+        ring: "ring-1 ring-inset ring-status-busy",
+        label: "Busy",
+      },
+    };
+
     return (
       <div
-        className="day-column"
+        className="day-column flex-1 border-r border-outline-variant last:border-r-0 relative touch-none select-none"
         key={dateIso}
         data-date={dateIso}
         onPointerDown={(e) => handlePointerDown(e, dateIso)}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         style={{
-          flex: 1,
           height: "1440px",
-          borderRight: "1px solid var(--subtle-gray)",
-          position: "relative",
           backgroundSize: "100% 60px",
-          touchAction: "none",
-          backgroundImage: "linear-gradient(to bottom, var(--border-subtle) 1px, transparent 1px)",
+          backgroundImage: "linear-gradient(to bottom, var(--outline-variant) 1px, transparent 1px)",
           cursor: canEdit ? "crosshair" : "default",
         }}
       >
@@ -792,7 +1061,7 @@ export default function CommunalCalendar({
                 position: "absolute",
                 top: `${top}px`,
                 height: `${height}px`,
-                left: "1px",
+                left: "2px",
                 right: "2px",
                 display: "flex",
                 gap: "2px",
@@ -803,15 +1072,18 @@ export default function CommunalCalendar({
                 const isLocal = vb.data[col].isLocal;
                 const bData = vb.data[col];
                 const isClickable = Boolean(canEdit && isLocal && bData.localId);
-                const isLocalBorder = isLocal
-                  ? "1px solid rgba(255,255,255,0.9)"
-                  : "1px solid transparent";
-                const bgCol = COLOR_MAP[col];
+                const styles = statusStyles[col];
 
                 return (
                   <div
                     key={col}
-                    className="event-piece animate-in shadow-[0_0_10px_rgba(0,0,0,0.5)]"
+                    className={`event-piece flex-1 rounded-sm px-1.5 py-1 overflow-hidden transition-opacity ${
+                      styles.card
+                    } ${isLocal ? styles.ring : ""} ${
+                      isClickable
+                        ? "pointer-events-auto cursor-pointer hover:opacity-90"
+                        : "pointer-events-none"
+                    }`}
                     onClick={(e) => {
                       if (isClickable && bData.localId) {
                         e.stopPropagation();
@@ -840,40 +1112,12 @@ export default function CommunalCalendar({
                         });
                       }
                     }}
-                    style={{
-                      flex: 1,
-                      background: bgCol,
-                      borderRadius: "2px",
-                      padding: "4px 6px",
-                      overflow: "hidden",
-                      pointerEvents: isClickable ? "auto" : "none",
-                      cursor: isClickable ? "pointer" : "default",
-                      border: isLocalBorder,
-                      animation: "fadeOpac 0.2s",
-                    }}
                     title={bData.localNote || ""}
                   >
-                    <div
-                      style={{
-                        fontWeight: 800,
-                        fontSize: "11px",
-                        color: col === "green" || col === "orange" ? "black" : "white",
-                        marginBottom: "2px",
-                        textTransform: "uppercase",
-                        letterSpacing: "1px",
-                      }}
-                    >
-                      {col === "green" ? "Free" : col === "orange" ? "Maybe" : "Busy"}
+                    <div className="font-mono text-mono-sm font-semibold leading-tight truncate">
+                      {bData.names.size} {styles.label}
                     </div>
-                    <div
-                      style={{
-                        fontSize: "10px",
-                        opacity: 0.9,
-                        color: col === "green" || col === "orange" ? "black" : "white",
-                        lineHeight: 1.2,
-                        fontWeight: 500,
-                      }}
-                    >
+                    <div className="font-body text-[11px] leading-tight opacity-85 truncate">
                       {Array.from(bData.names).join(", ")}
                     </div>
                   </div>
@@ -883,13 +1127,13 @@ export default function CommunalCalendar({
           );
         })}
 
-        {/* Finalised Agenda Overlay (Gold Gradient) */}
+        {/* Finalised Agenda Overlay */}
         {agendaDate === dateIso && agendaStart && agendaEnd && (
           <div
             style={{
               position: "absolute",
-              left: "-4px",
-              right: "-4px",
+              left: "2px",
+              right: "2px",
               top: `${(() => {
                 const [h, m] = agendaStart.split(":").map(Number);
                 return (h * 60 + (m || 0)) * (PIXELS_PER_HOUR / 60);
@@ -897,40 +1141,27 @@ export default function CommunalCalendar({
               height: `${(() => {
                 const [sh, sm] = agendaStart.split(":").map(Number);
                 const [eh, em] = agendaEnd.split(":").map(Number);
-                return Math.max(20, (eh * 60 + (em || 0) - (sh * 60 + (sm || 0))) * (PIXELS_PER_HOUR / 60));
+                return Math.max(
+                  24,
+                  (eh * 60 + (em || 0) - (sh * 60 + (sm || 0))) * (PIXELS_PER_HOUR / 60)
+                );
               })()}px`,
               zIndex: 10,
-              border: "2px dashed #fbbf24",
-              borderRadius: "8px",
-              background:
-                "linear-gradient(135deg, rgba(251, 191, 36, 0.3) 0%, rgba(245, 158, 11, 0.4) 100%)",
-              boxShadow: "0 0 20px rgba(245, 158, 11, 0.3)",
-              pointerEvents: "none",
-              display: "flex",
-              justifyContent: "center",
-              alignItems: "center",
             }}
+            className="pointer-events-none rounded border-2 border-dashed border-primary bg-primary/10 flex items-center justify-center"
           >
-            <div
-              style={{
-                background: "var(--bg-surface)",
-                border: "1px solid #fbbf24",
-                color: "#fbbf24",
-                padding: "4px 12px",
-                borderRadius: "12px",
-                fontWeight: "bold",
-                fontSize: "0.85rem",
-                backdropFilter: "blur(4px)",
-                boxShadow: "0 4px 6px rgba(0,0,0,0.3)",
-              }}
-            >
-              Finalised Agenda Time
-            </div>
+            <span className="px-gutter-sm py-gutter-xs rounded-sm bg-primary text-on-primary font-mono text-mono-sm">
+              FINAL AGENDA WINDOW
+            </span>
           </div>
         )}
       </div>
     );
   };
+
+  if (loading) {
+    return <CalendarContentSkeleton />;
+  }
 
   const todayIso = formatObjToIsoDate(new Date());
   const defaultModalDate = days.some((d) => formatObjToIsoDate(d) === todayIso)
@@ -938,37 +1169,118 @@ export default function CommunalCalendar({
     : formatObjToIsoDate(days[0]);
   const defaultStartHour = Math.min(22, new Date().getHours() + 1);
 
+  const dateSpanLabel =
+    days.length > 0
+      ? `${days[0].toLocaleDateString(undefined, { month: "short", day: "numeric" })} – ${days[
+          days.length - 1
+        ].toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`
+      : "";
+
+  const topDayIso = optimalWindows[0]?.dateIso;
+
   return (
-    <div
-      className="glass-panel animate-in"
-      style={{
-        padding: "0 0 0 0",
-        display: "flex",
-        flexDirection: "column",
-        background: "var(--bg-base)",
-        overflow: "hidden",
-        borderRadius: "12px",
-        border: "1px solid var(--border-subtle)",
-      }}
-    >
-      {/* Action Header */}
-      <div
-        style={{
-          padding: "16px",
-          borderBottom: "1px solid var(--border-subtle)",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          background: "var(--subtle-gray)",
-          flexWrap: "wrap",
-          gap: "12px",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
+      {/* Left Primary Column: Control Bar + Communal Liquidity Grid (8 cols) */}
+      <section className="lg:col-span-8 flex flex-col gap-gutter-md">
+        {/* Control Bar */}
+        <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
+          <div className="flex items-center gap-gutter-sm">
+            <span className="font-label text-label-sm text-on-surface-variant">MODE:</span>
+            {isHost && onPermissionModeChange ? (
+              <div
+                role="tablist"
+                aria-label="Permission modes"
+                className="inline-flex items-center p-gutter-xs rounded bg-surface-container border border-outline-variant gap-gutter-xs"
+              >
+                {(
+                  [
+                    ["full_edit", "Full Edit"],
+                    ["suggestion", "Suggestion"],
+                    ["view_only", "View-Only"],
+                  ] as [PermissionLevel, string][]
+                ).map(([perm, label]) => {
+                  const selected = roomPermission === perm;
+                  return (
+                    <button
+                      key={perm}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => onPermissionModeChange(perm)}
+                      className={`btn-press px-gutter-md py-gutter-xs rounded-sm font-label text-label-sm ${
+                        selected
+                          ? "bg-surface-lowest text-on-surface border border-outline-variant"
+                          : "text-on-surface-variant hover:text-on-surface"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <span className="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface uppercase">
+                {canEdit ? "CONTRIBUTOR" : "VIEW-ONLY"}
+              </span>
+            )}
+          </div>
+
           {canEdit ? (
-            <>
+            <div className="flex flex-wrap items-center gap-gutter-sm">
+              <span className="font-label text-label-sm text-on-surface-variant">BRUSH:</span>
+              <div className="inline-flex items-center gap-gutter-xs">
+                {(
+                  [
+                    [
+                      "green",
+                      "Open",
+                      "bg-status-open",
+                      "bg-status-open-container text-on-status-open-container border-status-open",
+                    ],
+                    [
+                      "orange",
+                      "Negotiable",
+                      "bg-status-negotiable",
+                      "bg-status-negotiable-container text-on-status-negotiable-container border-status-negotiable",
+                    ],
+                    [
+                      "red",
+                      "Busy",
+                      "bg-status-busy",
+                      "bg-status-busy-container text-on-status-busy-container border-status-busy",
+                    ],
+                  ] as [BlockStatus, string, string, string][]
+                ).map(([status, label, dotCls, activeCls]) => {
+                  const active = activeBrush === status;
+                  return (
+                    <button
+                      key={status}
+                      type="button"
+                      onClick={() => setActiveBrush(status)}
+                      className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm border font-label text-label-sm ${
+                        active
+                          ? activeCls
+                          : "bg-surface-container text-on-surface-variant border-transparent hover:border-outline-variant"
+                      }`}
+                    >
+                      <span className={`w-2 h-2 rounded-full ${dotCls}`} />
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-negotiable-container text-on-status-negotiable-container font-mono text-mono-sm">
+              <Lock size={12} aria-hidden="true" />
+              <span>VIEW-ONLY MODE</span>
+            </div>
+          )}
+
+          {canEdit && (
+            <div className="flex items-center gap-gutter-xs">
               <button
-                className="btn-outline !px-4 !py-2 !text-sm"
+                type="button"
                 onClick={() =>
                   initModalNew(
                     defaultModalDate,
@@ -976,495 +1288,572 @@ export default function CommunalCalendar({
                     (defaultStartHour + 1) * 60
                   )
                 }
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
               >
-                + Create Event
+                <Plus size={14} aria-hidden="true" />
+                <span>Add Block</span>
               </button>
 
               <button
-                className="btn-outline !px-4 !py-2 !text-sm !bg-[#4285F4]/10 hover:!bg-[#4285F4]/20 !border-[#4285F4]/40 !text-[#4285F4]"
+                type="button"
                 disabled={isSyncingGoogle}
                 onClick={handleSyncGoogleCalendarClick}
-                style={{ cursor: isSyncingGoogle ? "wait" : "pointer" }}
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
               >
                 {isSyncingGoogle ? (
-                  <RefreshCw size={16} className="animate-spin" />
+                  <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
                 ) : (
-                  <Calendar size={16} />
+                  <Calendar size={14} aria-hidden="true" />
                 )}
-                {isSyncingGoogle ? "Syncing..." : "Sync Google Calendar"}
+                <span>{isSyncingGoogle ? "Syncing..." : "Sync Google"}</span>
               </button>
-            </>
-          ) : (
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "6px",
-                padding: "6px 14px",
-                borderRadius: "20px",
-                background: "rgba(251, 191, 36, 0.12)",
-                border: "1px solid rgba(251, 191, 36, 0.3)",
-                color: "#fbbf24",
-                fontSize: "0.85rem",
-                fontWeight: 600,
-              }}
-            >
-              <Lock size={14} /> View-only mode
             </div>
           )}
+        </div>
 
-          <div style={{ display: "flex", gap: "4px", alignItems: "center", marginLeft: "12px" }}>
+        {/* Empty Availability Guidance Banner */}
+        {allBlocks.length === 0 && !dismissedEmptyHint && (
+          <div className="animate-terminal-enter bg-surface-lowest border border-outline-variant rounded-md px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md">
+            <div className="flex items-center gap-gutter-sm">
+              <div className="w-8 h-8 rounded bg-secondary-container text-on-secondary-container flex items-center justify-center shrink-0">
+                <Info size={16} aria-hidden="true" />
+              </div>
+              <div>
+                <span className="font-title text-title-sm text-on-surface block">
+                  No availability painted yet
+                </span>
+                <span className="font-body text-body-sm text-on-surface-variant">
+                  {canEdit
+                    ? "Drag vertically on any day column to mark Open, Negotiable, or Busy windows—or click Sync Google."
+                    : "Participants have not added availability blocks to this grid yet."}
+                </span>
+              </div>
+            </div>
             <button
-              disabled={currentWeekOffset === 0}
-              onClick={() => setCurrentWeekOffset((prev) => Math.max(0, prev - 1))}
-              style={{
-                width: "32px",
-                height: "32px",
-                borderRadius: "50%",
-                border: "1px solid var(--border-subtle)",
-                background: "var(--subtle-gray)",
-                color: currentWeekOffset === 0 ? "var(--text-muted)" : "var(--text-main)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: currentWeekOffset === 0 ? "not-allowed" : "pointer",
-              }}
+              type="button"
+              onClick={() => setDismissedEmptyHint(true)}
+              aria-label="Dismiss hint"
+              className="w-7 h-7 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low shrink-0"
             >
-              &lt;
-            </button>
-            <button
-              disabled={!hasNextWeek}
-              onClick={() => setCurrentWeekOffset((prev) => prev + 1)}
-              style={{
-                width: "32px",
-                height: "32px",
-                borderRadius: "50%",
-                border: "1px solid var(--border-subtle)",
-                background: "var(--subtle-gray)",
-                color: !hasNextWeek ? "var(--text-muted)" : "var(--text-main)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                cursor: !hasNextWeek ? "not-allowed" : "pointer",
-              }}
-            >
-              &gt;
+              <X size={13} />
             </button>
           </div>
-        </div>
+        )}
 
-        <div style={{ display: "flex", gap: "1rem", alignItems: "center", minHeight: "36px" }}>
-          {isSaving && (
-            <div style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--text-muted)", fontSize: "0.85rem" }}>
-              <RefreshCw size={14} className="animate-spin" /> Saving to cloud...
+        {/* Communal Calendar Grid Card */}
+        <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-hidden">
+          <div className="px-gutter-lg py-gutter-md border-b border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-low">
+            <div className="flex items-center gap-gutter-sm">
+              <h2 className="font-headline text-headline-md text-on-surface">
+                Communal Liquidity Grid
+              </h2>
+              <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase">
+                {dateSpanLabel}
+              </span>
             </div>
-          )}
-        </div>
-      </div>
 
-      {/* Grid Container */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          height: "500px",
-          overflowY: "auto",
-          overflowX: "auto",
-          position: "relative",
-        }}
-        ref={gridRef}
-      >
-        {/* Headers Row (Sticky Top) */}
-        <div
-          style={{
-            display: "flex",
-            position: "sticky",
-            top: 0,
-            zIndex: 10,
-            background: "var(--bg-base)",
-            width: "100%",
-            minWidth: "min-content",
-          }}
-        >
-          {/* Top-Left Corner */}
-          <div
-            style={{
-              width: "60px",
-              minWidth: "60px",
-              borderRight: "1px solid var(--border-subtle)",
-              borderBottom: "1px solid var(--border-subtle)",
-              position: "sticky",
-              left: 0,
-              background: "var(--bg-base)",
-              zIndex: 11,
-            }}
-          ></div>
+            <div className="flex items-center gap-gutter-sm">
+              {isSaving ? (
+                <span className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-surface-variant">
+                  <RefreshCw size={12} className="animate-spin" />
+                  SAVING...
+                </span>
+              ) : (
+                <span className="hidden sm:inline font-body text-body-sm text-on-surface-variant">
+                  {canEdit ? "Drag slots to paint or click a block to edit" : "Read-only schedule"}
+                </span>
+              )}
 
-          {/* Day Headers */}
-          <div
-            style={{
-              display: "flex",
-              flex: 1,
-              minWidth: "700px",
-              borderBottom: "1px solid var(--subtle-gray)",
-            }}
-            className="bg-dashboard-bg"
-          >
-            {days.map((d) => {
-              const isToday = d.toDateString() === new Date().toDateString();
-              return (
-                <div
-                  key={d.toISOString()}
-                  style={{
-                    flex: 1,
-                    textAlign: "center",
-                    borderRight: "1px solid var(--subtle-gray)",
-                    fontSize: "12px",
-                    color: "var(--text-muted)",
-                    textTransform: "uppercase",
-                    display: "flex",
-                    flexDirection: "column",
-                    justifyContent: "center",
-                    padding: "4px 0",
-                    height: "50px",
-                    fontWeight: "700",
-                    fontFamily: "sans-serif",
-                    letterSpacing: "1px",
-                  }}
+              <div className="flex items-center gap-gutter-xs">
+                <button
+                  type="button"
+                  disabled={currentWeekOffset === 0}
+                  onClick={() => setCurrentWeekOffset((prev) => Math.max(0, prev - 1))}
+                  aria-label="Previous week"
+                  className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
                 >
-                  <span style={{ color: isToday ? "var(--neon-blue, #00e5ff)" : "inherit", lineHeight: 1 }}>
-                    {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()]}
+                  <ChevronLeft size={15} />
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasNextWeek}
+                  onClick={() => setCurrentWeekOffset((prev) => prev + 1)}
+                  aria-label="Next week"
+                  className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <ChevronRight size={15} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Scrollable Matrix Container */}
+          <div className="h-[540px] overflow-y-auto overflow-x-auto relative" ref={gridRef}>
+            <div className="flex sticky top-0 z-10 bg-surface-low border-b border-outline-variant min-w-[680px]">
+              <div className="w-[64px] min-w-[64px] p-gutter-sm border-r border-outline-variant sticky left-0 bg-surface-low z-20 flex items-center justify-center">
+                <span className="font-mono text-mono-sm text-on-surface-variant">
+                  {utcOffsetLabel}
+                </span>
+              </div>
+
+              <div className="flex flex-1">
+                {days.map((d) => {
+                  const dIso = formatObjToIsoDate(d);
+                  const isToday = d.toDateString() === new Date().toDateString();
+                  const isTopDay = topDayIso === dIso && allBlocks.length > 0;
+                  return (
+                    <div
+                      key={dIso}
+                      className={`flex-1 p-gutter-sm border-r border-outline-variant last:border-r-0 text-center ${
+                        isTopDay ? "bg-status-open-container" : ""
+                      }`}
+                    >
+                      <div
+                        className={`font-label text-label-sm uppercase ${
+                          isTopDay
+                            ? "text-on-status-open-container"
+                            : "text-on-surface-variant"
+                        }`}
+                      >
+                        {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}
+                        {isTopDay ? " · TOP" : isToday ? " · NOW" : ""}
+                      </div>
+                      <div
+                        className={`font-mono text-mono-md tabular-nums ${
+                          isTopDay ? "text-on-status-open-container" : "text-on-surface"
+                        }`}
+                      >
+                        {String(d.getDate()).padStart(2, "0")}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex min-w-[680px]">
+              <div className="w-[64px] min-w-[64px] border-r border-outline-variant sticky left-0 bg-surface-lowest z-10">
+                {hours.map((h) => (
+                  <div
+                    key={h}
+                    className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-outline-variant"
+                  >
+                    {`${String(h).padStart(2, "0")}:00`}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-1 relative">
+                {days.map((d) => renderDayColumn(formatObjToIsoDate(d)))}
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Right Intelligence Rail */}
+      <aside className="lg:col-span-4 flex flex-col gap-gutter-lg">
+        {/* Best Time Calculator */}
+        <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+          <div className="flex items-center justify-between gap-gutter-sm">
+            <div>
+              <span className="font-label text-label-sm text-on-surface-variant">
+                BEST TIME CALCULATOR
+              </span>
+              <h2 className="font-headline text-headline-md text-on-surface">
+                Optimal Equilibrium
+              </h2>
+            </div>
+            <span className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm tabular-nums">
+              TOP 3
+            </span>
+          </div>
+
+          <div className="flex flex-col gap-gutter-sm">
+            {optimalWindows.map((win, idx) => (
+              <button
+                key={`${win.dateIso}-${win.hour}`}
+                type="button"
+                onClick={() => {
+                  if (gridRef.current) {
+                    gridRef.current.scrollTo({
+                      top: Math.max(0, (win.hour - 1) * PIXELS_PER_HOUR),
+                      behavior: "smooth",
+                    });
+                  }
+                }}
+                className={`btn-press text-left rounded-md p-gutter-md flex flex-col gap-gutter-xs border ${
+                  idx === 0
+                    ? "bg-surface-low border-status-open"
+                    : "bg-surface-lowest border-outline-variant hover:bg-surface-low"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-gutter-sm">
+                  <span className="font-title text-title-sm text-on-surface">
+                    #{idx + 1} · {win.dayLabel} · {formatHour12(win.hour)}
                   </span>
                   <span
-                    style={{
-                      fontSize: "20px",
-                      color: isToday ? "black" : "var(--text-main)",
-                      background: isToday ? "var(--neon-blue, #00e5ff)" : "transparent",
-                      borderRadius: "50%",
-                      width: "28px",
-                      height: "28px",
-                      display: "inline-flex",
-                      justifyContent: "center",
-                      alignItems: "center",
-                      margin: "2px auto 0",
-                      lineHeight: 1,
-                    }}
+                    className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums ${
+                      idx === 0
+                        ? "bg-status-open text-on-status-open"
+                        : win.matchPct >= 75
+                        ? "bg-status-open-container text-on-status-open-container"
+                        : "bg-status-negotiable-container text-on-status-negotiable-container"
+                    }`}
                   >
-                    {d.getDate()}
+                    {win.matchPct}% MATCH
                   </span>
                 </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Body Row */}
-        <div style={{ display: "flex", flex: 1, width: "100%", minWidth: "min-content" }}>
-          {/* Time Gutter */}
-          <div
-            style={{
-              width: "60px",
-              minWidth: "60px",
-              borderRight: "1px solid var(--border-subtle)",
-              position: "sticky",
-              left: 0,
-              background: "var(--bg-base)",
-              zIndex: 5,
-            }}
-          >
-            {hours.map((h) => (
-              <div
-                key={h}
-                style={{
-                  height: "60px",
-                  textAlign: "right",
-                  paddingRight: "8px",
-                  color: "var(--text-muted)",
-                  fontSize: "11px",
-                  transform: "translateY(-7px)",
-                  position: "relative",
-                }}
-              >
-                {h === 0 ? "" : `${h % 12 || 12} ${h >= 12 ? "PM" : "AM"}`}
-              </div>
+                <p className="font-body text-body-sm text-on-surface-variant">
+                  {win.openCount}/{Math.max(1, roster.length)} Open
+                  {win.negCount > 0 ? ` · ${win.negCount} Negotiable` : ""}
+                  {win.busyCount > 0 ? ` · ${win.busyCount} Busy` : ""}
+                </p>
+              </button>
             ))}
           </div>
+        </section>
 
-          {/* Day Columns */}
-          <div style={{ display: "flex", flex: 1, minWidth: "700px", position: "relative" }}>
-            {days.map((d) => renderDayColumn(formatObjToIsoDate(d)))}
+        {/* Participant Roster */}
+        <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+          <div className="flex items-center justify-between gap-gutter-sm">
+            <div>
+              <span className="font-label text-label-sm text-on-surface-variant">
+                PARTICIPANT ROSTER
+              </span>
+              <h2 className="font-headline text-headline-md text-on-surface">
+                {roster.length} {roster.length === 1 ? "Contributor" : "Contributors"}
+              </h2>
+            </div>
+            <span
+              role="status"
+              className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-status-open-container bg-status-open-container px-gutter-sm py-gutter-xs rounded-sm"
+            >
+              <span className="w-2 h-2 rounded-full bg-status-open" />
+              LIVE
+            </span>
           </div>
-        </div>
-      </div>
+
+          {roster.length === 0 ? (
+            <div className="rounded border border-dashed border-outline-variant p-gutter-md text-center font-body text-body-sm text-on-surface-variant">
+              Share your invite link to add participants to the roster.
+            </div>
+          ) : (
+            <ul className="divide-y divide-outline-variant">
+              {roster.map((member) => {
+                const isRoomHost = Boolean(hostId && member.user_id === hostId);
+                const hasBlocks = participantsWithBlocks.has(member.id);
+                const isMe = member.id === participantId;
+
+                return (
+                  <li
+                    key={member.id}
+                    className="py-gutter-sm flex items-center justify-between gap-gutter-sm"
+                  >
+                    <div className="flex items-center gap-gutter-sm min-w-0">
+                      <div
+                        className={`w-7 h-7 rounded-full flex items-center justify-center font-mono text-mono-sm shrink-0 ${
+                          isRoomHost
+                            ? "bg-primary text-on-primary"
+                            : member.is_guest
+                            ? "bg-status-negotiable-container text-on-status-negotiable-container"
+                            : "bg-secondary-container text-on-secondary-container"
+                        }`}
+                      >
+                        {getInitials(member.display_name)}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-title text-title-sm text-on-surface truncate">
+                          {member.display_name}
+                          {isRoomHost ? " (Host)" : isMe ? " (You)" : ""}
+                        </div>
+                        <div className="font-body text-body-sm text-on-surface-variant">
+                          {hasBlocks ? "Availability submitted" : "Awaiting blocks"}
+                        </div>
+                      </div>
+                    </div>
+
+                    <span
+                      className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm shrink-0 ${
+                        hasBlocks
+                          ? "text-on-status-open-container bg-status-open-container"
+                          : member.is_guest
+                          ? "text-on-status-negotiable-container bg-status-negotiable-container"
+                          : "text-on-surface-variant bg-surface-container"
+                      }`}
+                    >
+                      {hasBlocks ? "READY" : member.is_guest ? "GUEST" : "PENDING"}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      </aside>
 
       {/* Block Editor Modal */}
       {isModalOpen && canEdit && (
         <div
-          style={{
-            position: "fixed",
-            top: 0,
-            left: 0,
-            right: 0,
-            bottom: 0,
-            background: "rgba(0,0,0,0.6)",
-            backdropFilter: "blur(4px)",
-            zIndex: 1000,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-gutter-lg animate-backdrop-enter"
           onClick={(e) => {
             if (e.target === e.currentTarget) handleCloseModal();
           }}
         >
-          <div
-            className="glass-panel animate-in"
-            style={{
-              padding: "1.5rem",
-              width: "90%",
-              maxWidth: "420px",
-              position: "relative",
-              display: "flex",
-              flexDirection: "column",
-              gap: "1.2rem",
-              background: "var(--bg-surface)",
-              border: "1px solid var(--border-subtle)",
-              borderRadius: "12px",
-              boxShadow: "0 24px 38px 3px rgba(0,0,0,0.4)",
-            }}
-          >
-            <button
-              onClick={handleCloseModal}
-              style={{
-                position: "absolute",
-                top: 15,
-                right: 15,
-                background: "transparent",
-                border: "none",
-                color: "var(--text-muted)",
-                cursor: "pointer",
-              }}
-            >
-              <X size={18} />
-            </button>
+          <div className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md shadow-lg flex flex-col gap-gutter-md">
+            <header className="flex items-center justify-between pb-gutter-sm border-b border-outline-variant">
+              <div className="flex items-center gap-gutter-xs">
+                <Clock size={16} className="text-primary" aria-hidden="true" />
+                <h3 className="font-headline text-headline-md text-on-surface">
+                  {editingBlockId ? "Adjust Availability Block" : "Paint Availability Block"}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseModal}
+                className="w-8 h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
+                aria-label="Close modal"
+              >
+                <X size={16} />
+              </button>
+            </header>
 
-            <h3
-              style={{
-                margin: 0,
-                color: "var(--text-main)",
-                fontSize: "1.2rem",
-                display: "flex",
-                alignItems: "center",
-                gap: "8px",
-              }}
-            >
-              {editingBlockId ? "Edit Block" : "Time Scheduler"} <Clock size={16} />
-            </h3>
+            {modalError && (
+              <div
+                role="alert"
+                className="rounded border border-status-busy bg-status-busy-container text-on-status-busy-container px-gutter-md py-gutter-xs font-body text-body-sm flex items-start gap-gutter-xs"
+              >
+                <AlertCircle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{modalError}</span>
+              </div>
+            )}
 
-            {/* Status Type */}
-            <div style={{ display: "flex", gap: "0.5rem" }}>
-              {([["green", "Free"], ["orange", "Maybe"], ["red", "Busy"]] as [BlockStatus, string][]).map(
-                ([col, label]) => (
-                  <button
-                    key={col}
-                    onClick={() => setModalColor(col)}
-                    style={{
-                      flex: 1,
-                      padding: "8px",
-                      borderRadius: "8px",
-                      border:
-                        modalColor === col ? "2px solid var(--text-main)" : "2px solid transparent",
-                      background: COLOR_MAP[col],
-                      color: col === "red" ? "#fff" : "#000",
-                      cursor: "pointer",
-                      fontWeight: 600,
-                      transition: "0.2s",
-                    }}
-                  >
-                    {label}
-                  </button>
-                )
-              )}
+            <div className="grid grid-cols-3 gap-gutter-xs">
+              {(
+                [
+                  ["green", "Open", "bg-status-open text-on-status-open border-status-open"],
+                  [
+                    "orange",
+                    "Negotiable",
+                    "bg-status-negotiable text-on-status-negotiable border-status-negotiable",
+                  ],
+                  ["red", "Busy", "bg-status-busy text-on-status-busy border-status-busy"],
+                ] as [BlockStatus, string, string][]
+              ).map(([col, label, activeCls]) => (
+                <button
+                  key={col}
+                  type="button"
+                  onClick={() => setModalColor(col)}
+                  className={`btn-press py-gutter-xs px-gutter-sm rounded border font-label text-label-lg ${
+                    modalColor === col
+                      ? activeCls
+                      : "bg-surface-low text-on-surface-variant border-outline-variant hover:text-on-surface"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
 
-            {/* Time Setup */}
-            <div style={{ display: "flex", gap: "1rem" }}>
-              <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label style={{ fontSize: "0.75rem", color: "var(--text-muted)", textTransform: "uppercase" }}>
-                  Start
-                </label>
+            <div className="grid grid-cols-2 gap-gutter-sm">
+              <div className="flex flex-col gap-gutter-xs">
+                <label className="font-label text-label-sm text-on-surface-variant">START</label>
                 <input
                   type="time"
                   step="60"
-                  style={{
-                    border: "1px solid var(--border-subtle)",
-                    background: "var(--subtle-gray)",
-                    padding: "10px",
-                    borderRadius: "4px",
-                    color: "var(--text-main)",
-                  }}
                   value={modalStart}
                   onChange={(e) => setModalStart(e.target.value)}
+                  className="w-full rounded border border-outline-variant bg-surface-low px-gutter-sm py-gutter-xs font-mono text-mono-md text-on-surface"
                 />
               </div>
-              <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: "4px" }}>
-                <label style={{ fontSize: "0.75rem", color: "var(--text-muted)", textTransform: "uppercase" }}>
-                  End
-                </label>
+              <div className="flex flex-col gap-gutter-xs">
+                <label className="font-label text-label-sm text-on-surface-variant">END</label>
                 <input
                   type="time"
                   step="60"
-                  style={{
-                    border: "1px solid var(--border-subtle)",
-                    background: "var(--subtle-gray)",
-                    padding: "10px",
-                    borderRadius: "4px",
-                    color: "var(--text-main)",
-                  }}
                   value={modalEnd}
                   onChange={(e) => setModalEnd(e.target.value)}
+                  className="w-full rounded border border-outline-variant bg-surface-low px-gutter-sm py-gutter-xs font-mono text-mono-md text-on-surface"
                 />
               </div>
             </div>
 
-            {/* Note area */}
-            <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-              <label style={{ fontSize: "0.75rem", color: "var(--text-muted)", textTransform: "uppercase" }}>
-                Notes (Optional)
+            <div className="flex flex-col gap-gutter-xs">
+              <label className="font-label text-label-sm text-on-surface-variant">
+                CUSTOM NOTE (OPT-IN)
               </label>
               <input
                 type="text"
-                placeholder="e.g. Call me if absolutely needed"
+                placeholder="e.g. Can join after 6:15 PM"
                 value={modalNote}
                 onChange={(e) => setModalNote(e.target.value)}
-                style={{
-                  border: "1px solid var(--border-subtle)",
-                  background: "var(--subtle-gray)",
-                  padding: "10px",
-                  borderRadius: "4px",
-                  color: "var(--text-main)",
-                }}
+                className="w-full rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-xs font-body text-body-md text-on-surface"
               />
             </div>
 
-            <div style={{ display: "flex", justifyContent: "space-between", marginTop: "0.5rem" }}>
+            <footer className="flex items-center justify-between pt-gutter-xs">
               {editingBlockId ? (
                 <button
+                  type="button"
                   onClick={handleDeleteLocal}
-                  style={{
-                    background: "transparent",
-                    color: "#fca5a5",
-                    border: "none",
-                    cursor: "pointer",
-                    fontSize: "0.9rem",
-                  }}
+                  className="font-label text-label-lg text-status-busy hover:underline"
                 >
                   Delete Block
                 </button>
               ) : (
-                <div></div>
+                <div />
               )}
-              <div style={{ display: "flex", gap: "0.5rem", marginLeft: "auto" }}>
+              <div className="flex items-center gap-gutter-xs">
                 <button
+                  type="button"
                   onClick={handleCloseModal}
-                  style={{
-                    background: "transparent",
-                    border: "1px solid var(--border-subtle)",
-                    padding: "8px 12px",
-                    borderRadius: "8px",
-                    color: "var(--text-main)",
-                    cursor: "pointer",
-                    fontSize: "0.9rem",
-                  }}
+                  className="btn-press px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
                   onClick={handleApplyModal}
-                  className="btn-primary"
-                  style={{ padding: "8px 16px", borderRadius: "8px", fontSize: "0.9rem" }}
+                  className="btn-press px-gutter-lg py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90"
                 >
-                  Save
+                  Save Block
                 </button>
               </div>
-            </div>
+            </footer>
           </div>
         </div>
       )}
 
+      {/* Google Calendar Privacy Modal */}
       {syncPrivacyPromptOpen && canEdit && (
         <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            backgroundColor: "rgba(0,0,0,0.7)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 1000,
-            padding: "20px",
-          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-gutter-lg animate-backdrop-enter"
           onClick={() => setSyncPrivacyPromptOpen(false)}
         >
           <div
-            style={{
-              background: "var(--bg-surface)",
-              padding: "32px",
-              borderRadius: "16px",
-              width: "100%",
-              maxWidth: "450px",
-              border: "1px solid var(--border-subtle)",
-              boxShadow: "0 25px 50px -12px rgba(0,0,0,0.5)",
-              animation: "slideUpFade 0.2s ease-out",
-            }}
+            className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md shadow-lg flex flex-col gap-gutter-md"
             onClick={(e) => e.stopPropagation()}
           >
-            <h2
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "10px",
-                margin: "0 0 16px 0",
-                color: "var(--text-main)",
-                fontSize: "1.25rem",
-              }}
-            >
-              Calendar Privacy Settings
-            </h2>
-            <p style={{ color: "var(--text-muted)", fontSize: "1rem", lineHeight: 1.5, marginBottom: "24px" }}>
-              Do you want to include the real event titles on the grid? <br />
+            <div>
+              <span className="font-label text-label-sm text-on-surface-variant">
+                PRIVACY BY DEFAULT
+              </span>
+              <h2 className="font-headline text-headline-md text-on-surface">
+                Calendar Sync Privacy
+              </h2>
+            </div>
+
+            <p className="font-body text-body-md text-on-surface-variant leading-relaxed">
+              Choose whether to include Google Calendar event titles on the shared grid:
               <br />
-              • <strong>Yes</strong>: Share the titles (e.g. &apos;Doctor Appointment&apos;).
+              • <strong>Keep Anonymous (Recommended):</strong> Imports intervals as generic
+              &ldquo;Busy&rdquo; blocks.
               <br />
-              • <strong>No</strong>: Keep them completely anonymous (&apos;Busy&apos;).
+              • <strong>Include Titles:</strong> Shares event titles as custom notes.
             </p>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "12px", marginTop: "1rem" }}>
+            <footer className="flex items-center justify-end gap-gutter-xs pt-gutter-xs">
               <button
+                type="button"
                 onClick={() => performGcalSync(false)}
-                className="btn-outline !rounded-lg !px-6 !py-2.5"
+                className="btn-press px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90"
               >
-                No
+                Keep Anonymous
               </button>
               <button
+                type="button"
                 onClick={() => performGcalSync(true)}
-                style={{
-                  background: "var(--accent-primary)",
-                  border: "1px solid var(--accent-primary)",
-                  color: "#fff",
-                  padding: "10px 24px",
-                  borderRadius: "8px",
-                  cursor: "pointer",
-                  fontWeight: 500,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: "6px",
-                }}
+                className="btn-press px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
               >
-                Yes
+                Include Titles
               </button>
-            </div>
+            </footer>
           </div>
+        </div>
+      )}
+
+      {/* Confirm Google Account Link Dialog */}
+      <ConfirmDialog
+        open={gcalLinkPromptOpen}
+        kicker="GOOGLE CALENDAR OAUTH"
+        title="Connect Your Google Account"
+        description="GroupSync needs read-only access to your Google Calendar busy intervals. You will be redirected to Google to authorize access."
+        confirmLabel="Continue to Google"
+        loading={gcalLinkLoading}
+        onConfirm={triggerGoogleOAuth}
+        onCancel={() => setGcalLinkPromptOpen(false)}
+      />
+
+      {/* Google Calendar Sync Interrupted Modal (Stitch error_states_desktop pattern) */}
+      {gcalErrorModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-gutter-lg animate-backdrop-enter"
+          onClick={() => setGcalErrorModal(null)}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="gcal-err-title"
+            className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md shadow-lg flex flex-col gap-gutter-md"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="flex items-start justify-between gap-gutter-sm pb-gutter-sm border-b border-outline-variant">
+              <div className="flex items-center gap-gutter-sm">
+                <div className="w-9 h-9 rounded bg-status-busy-container text-on-status-busy-container flex items-center justify-center shrink-0">
+                  <CloudOff size={18} aria-hidden="true" />
+                </div>
+                <div>
+                  <span className="font-mono text-mono-sm text-on-status-busy-container">
+                    {gcalErrorModal.code}
+                  </span>
+                  <h3 id="gcal-err-title" className="font-headline text-headline-md text-on-surface">
+                    Google Calendar Sync Interrupted
+                  </h3>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGcalErrorModal(null)}
+                aria-label="Dismiss modal"
+                className="w-8 h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
+              >
+                <X size={15} />
+              </button>
+            </header>
+
+            <p className="font-body text-body-md text-on-surface-variant text-pretty">
+              {gcalErrorModal.message}
+            </p>
+
+            <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex items-center justify-between gap-gutter-sm">
+              <span className="font-mono text-mono-sm text-on-surface-variant">
+                SCOPE: calendar.readonly
+              </span>
+              <span className="font-mono text-mono-sm text-on-surface">MANUAL EDITING ACTIVE</span>
+            </div>
+
+            <footer className="flex items-center justify-end gap-gutter-xs pt-gutter-xs">
+              <button
+                type="button"
+                onClick={() => setGcalErrorModal(null)}
+                className="btn-press px-gutter-md py-gutter-xs rounded bg-surface-lowest text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-low"
+              >
+                Continue Manually
+              </button>
+              <button
+                type="button"
+                disabled={gcalLinkLoading}
+                onClick={() => {
+                  setGcalErrorModal(null);
+                  triggerGoogleOAuth();
+                }}
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90"
+              >
+                <RefreshCw size={14} aria-hidden="true" />
+                <span>Reconnect Google</span>
+              </button>
+            </footer>
+          </section>
         </div>
       )}
     </div>

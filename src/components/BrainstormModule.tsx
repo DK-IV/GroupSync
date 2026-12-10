@@ -1,12 +1,38 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { supabase } from "@/utils/supabase";
 import { isSafeHttpUrl, sanitizeHttpUrl } from "@/utils/urlSafety";
+import { formatAppError } from "@/utils/errorMessages";
+import { useToast } from "@/components/ToastProvider";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { EmptyState } from "@/components/EmptyState";
+import { BrainstormContentSkeleton, UnfurlLoadingCard } from "@/components/TerminalSkeletons";
 import type { BrainstormIdea, IdeaVote } from "@/types/groupsync";
-import { Plus, Sparkles, AlertCircle, MessageSquare, Edit2, Check, Trash2, Lock } from "lucide-react";
+import {
+  Plus,
+  AlertCircle,
+  Edit2,
+  Check,
+  Trash2,
+  Lock,
+  Sparkles,
+  ExternalLink,
+  ListChecks,
+  Video,
+  FileText,
+  Lightbulb,
+  Filter,
+} from "lucide-react";
 
 const getVoteRank = (v: IdeaVote): number => v.rank_value ?? v.rank_position ?? 0;
+
+function bordaPointsForRank(rank: number): number {
+  if (rank === 1) return 3;
+  if (rank === 2) return 2;
+  if (rank === 3) return 1;
+  return 0;
+}
 
 export default function BrainstormModule({
   eventId,
@@ -21,33 +47,56 @@ export default function BrainstormModule({
   canEditAgenda?: boolean;
   isHost?: boolean;
 }) {
+  const { toast } = useToast();
+  const pitchInputRef = useRef<HTMLInputElement>(null);
+
+  const [loading, setLoading] = useState(true);
   const [inputValue, setInputValue] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isUnfurling, setIsUnfurling] = useState(false);
+  const [failedUnfurlText, setFailedUnfurlText] = useState<string | null>(null);
   const [ideas, setIdeas] = useState<BrainstormIdea[]>([]);
   const [votes, setVotes] = useState<IdeaVote[]>([]);
   const [error, setError] = useState("");
-  const [winnerStr, setWinnerStr] = useState<string | null>(null);
-  const [talliedRanking, setTalliedRanking] = useState<string[] | null>(null);
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [filterKind, setFilterKind] = useState<"all" | "links" | "text">("all");
+  const [generatingAgenda, setGeneratingAgenda] = useState(false);
+
+  // Confirm delete dialog state
+  const [deletingIdea, setDeletingIdea] = useState<BrainstormIdea | null>(null);
+  const [deletingLoading, setDeletingLoading] = useState(false);
 
   const fetchIdeas = useCallback(async () => {
-    const { data } = await supabase
-      .from("brainstorm_ideas")
-      .select("*")
-      .eq("event_id", eventId)
-      .order("created_at", { ascending: false });
-
-    if (data) setIdeas(data as BrainstormIdea[]);
-
     try {
-      const { data: vData } = await supabase
-        .from("idea_votes")
+      const { data, error: ideasErr } = await supabase
+        .from("brainstorm_ideas")
         .select("*")
-        .eq("event_id", eventId);
-      if (vData) setVotes(vData as IdeaVote[]);
+        .eq("event_id", eventId)
+        .order("created_at", { ascending: false });
+
+      if (ideasErr) throw ideasErr;
+      if (data) setIdeas(data as BrainstormIdea[]);
+
+      try {
+        const { data: vData } = await supabase
+          .from("idea_votes")
+          .select("*")
+          .eq("event_id", eventId);
+        if (vData) setVotes(vData as IdeaVote[]);
+      } catch (err) {
+        console.log("Waiting for idea_votes table creation", err);
+      }
     } catch (err) {
-      console.log("Waiting for idea_votes table creation", err);
+      toast({
+        variant: "error",
+        code: "LOAD_IDEAS_FAILED",
+        title: "Failed to load brainstorm board",
+        description: formatAppError(err),
+      });
+    } finally {
+      setLoading(false);
     }
-  }, [eventId]);
+  }, [eventId, toast]);
 
   useEffect(() => {
     void Promise.resolve().then(() => fetchIdeas());
@@ -75,6 +124,108 @@ export default function BrainstormModule({
     };
   }, [eventId, fetchIdeas]);
 
+  const bordaStats = useMemo(() => {
+    const validIds = new Set(ideas.map((i) => i.id));
+    const pointsByIdea: Record<string, number> = {};
+    const firstChoiceByIdea: Record<string, number> = {};
+    const voters = new Set<string>();
+
+    ideas.forEach((i) => {
+      pointsByIdea[i.id] = 0;
+      firstChoiceByIdea[i.id] = 0;
+    });
+
+    votes.forEach((v) => {
+      if (!validIds.has(v.idea_id)) return;
+      const rank = getVoteRank(v);
+      if (rank <= 0) return;
+      voters.add(v.participant_id);
+      pointsByIdea[v.idea_id] = (pointsByIdea[v.idea_id] || 0) + bordaPointsForRank(rank);
+      if (rank === 1) {
+        firstChoiceByIdea[v.idea_id] = (firstChoiceByIdea[v.idea_id] || 0) + 1;
+      }
+    });
+
+    const ranked = [...ideas].sort((a, b) => {
+      const diff = (pointsByIdea[b.id] || 0) - (pointsByIdea[a.id] || 0);
+      if (diff !== 0) return diff;
+      return (firstChoiceByIdea[b.id] || 0) - (firstChoiceByIdea[a.id] || 0);
+    });
+
+    const positionMap: Record<string, number> = {};
+    ranked.forEach((item, idx) => {
+      positionMap[item.id] = idx + 1;
+    });
+
+    return {
+      pointsByIdea,
+      firstChoiceByIdea,
+      voterCount: voters.size,
+      ranked,
+      positionMap,
+    };
+  }, [ideas, votes]);
+
+  const myBallot = useMemo(() => {
+    const mine = votes
+      .filter((v) => v.participant_id === participantId && getVoteRank(v) > 0)
+      .sort((a, b) => getVoteRank(a) - getVoteRank(b));
+
+    return mine
+      .map((v) => ({
+        rank: getVoteRank(v),
+        idea: ideas.find((i) => i.id === v.idea_id) || null,
+      }))
+      .filter((entry) => Boolean(entry.idea));
+  }, [votes, ideas, participantId]);
+
+  const linkIdeasCount = useMemo(
+    () => ideas.filter((i) => isSafeHttpUrl(i.url)).length,
+    [ideas]
+  );
+  const textIdeasCount = ideas.length - linkIdeasCount;
+
+  const filteredIdeas = useMemo(() => {
+    if (filterKind === "links") return ideas.filter((i) => isSafeHttpUrl(i.url));
+    if (filterKind === "text") return ideas.filter((i) => !isSafeHttpUrl(i.url));
+    return ideas;
+  }, [ideas, filterKind]);
+
+  const submitAsPlainText = useCallback(
+    async (text: string) => {
+      if (!canContribute || !text.trim()) return;
+      setIsSubmitting(true);
+      setError("");
+      setFailedUnfurlText(null);
+      try {
+        const { error: dbError } = await supabase.from("brainstorm_ideas").insert([
+          {
+            event_id: eventId,
+            participant_id: participantId,
+            url: "",
+            title: text.trim(),
+            description: "Text Idea",
+            provider_name: "Member Suggestion",
+          },
+        ]);
+        if (dbError) throw dbError;
+
+        setInputValue("");
+        toast({
+          variant: "success",
+          title: "Pitch added",
+          description: "Submitted as a text idea.",
+        });
+        fetchIdeas();
+      } catch (err: unknown) {
+        setError(formatAppError(err, "Failed to submit text idea."));
+      } finally {
+        setIsSubmitting(false);
+      }
+    },
+    [canContribute, eventId, participantId, toast, fetchIdeas]
+  );
+
   const handleIdeaSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canContribute) return;
@@ -83,10 +234,13 @@ export default function BrainstormModule({
 
     setIsSubmitting(true);
     setError("");
+    setFailedUnfurlText(null);
+    setStatusBanner(null);
+
+    const looksLikeUrl = /^(https?:\/\/)/i.test(trimmed);
+    setIsUnfurling(looksLikeUrl);
 
     try {
-      const looksLikeUrl = /^(https?:\/\/)/i.test(trimmed);
-
       if (looksLikeUrl) {
         if (!isSafeHttpUrl(trimmed)) {
           throw new Error("Please enter a valid http:// or https:// URL.");
@@ -95,7 +249,24 @@ export default function BrainstormModule({
         const res = await fetch(`/api/unfurl?url=${encodeURIComponent(trimmed)}`);
         const meta = await res.json();
 
-        if (!res.ok) throw new Error(meta.error || "Failed to unfurl URL");
+        if (!res.ok) {
+          setFailedUnfurlText(trimmed);
+          const msg = meta.error || "Could not unfurl link metadata.";
+          setError(msg);
+          toast({
+            variant: "error",
+            code: "UNFURL_FAILED",
+            title: "Unable to unfurl link",
+            description: "The URL may be private or blocked. Convert it to a text pitch instead.",
+            action: {
+              label: "Convert to Text",
+              onClick: () => {
+                void submitAsPlainText(trimmed);
+              },
+            },
+          });
+          return;
+        }
 
         const { error: dbError } = await supabase.from("brainstorm_ideas").insert([
           {
@@ -126,14 +297,48 @@ export default function BrainstormModule({
       }
 
       setInputValue("");
-      setTalliedRanking(null);
-      setWinnerStr(null);
+      toast({
+        variant: "success",
+        title: "Pitch submitted",
+        description: looksLikeUrl ? "Link unfurled and added to board." : "Idea added to board.",
+      });
       fetchIdeas();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Failed to submit idea.");
+      setError(formatAppError(err, "Failed to submit idea."));
     } finally {
       setIsSubmitting(false);
+      setIsUnfurling(false);
     }
+  };
+
+  const confirmDeleteIdea = async () => {
+    if (!deletingIdea) return;
+    setDeletingLoading(true);
+    const { error: delErr } = await supabase
+      .from("brainstorm_ideas")
+      .delete()
+      .eq("id", deletingIdea.id);
+    setDeletingLoading(false);
+
+    if (delErr) {
+      toast({
+        variant: "error",
+        code: "DELETE_FAILED",
+        title: "Could not delete pitch",
+        description: formatAppError(delErr),
+      });
+      return;
+    }
+
+    const removedId = deletingIdea.id;
+    const removedTitle = deletingIdea.title;
+    setIdeas((prev) => prev.filter((item) => item.id !== removedId));
+    setDeletingIdea(null);
+    toast({
+      variant: "success",
+      title: "Pitch deleted",
+      description: `"${removedTitle}" was removed from the board.`,
+    });
   };
 
   const handleTallyVotes = () => {
@@ -147,8 +352,11 @@ export default function BrainstormModule({
 
     const organizedVoters = Object.keys(ballots);
     if (organizedVoters.length === 0) {
-      setWinnerStr("No votes cast yet!");
-      setTalliedRanking(null);
+      toast({
+        variant: "info",
+        title: "No votes cast yet",
+        description: "Rank at least one pitch (1st, 2nd, or 3rd) before tallying.",
+      });
       return;
     }
 
@@ -225,186 +433,467 @@ export default function BrainstormModule({
     );
 
     setIdeas(reorderedIdeas);
-    setTalliedRanking(finalRankingList);
 
     if (winnerId) {
       const wIdea = ideas.find((i) => i.id === winnerId);
-      setWinnerStr(`Results are in! Board reordered. Winner: ${wIdea?.title || "Unknown"}`);
+      setStatusBanner(`Board reordered by runoff consensus. Top pick: ${wIdea?.title || "Unknown"}`);
     } else {
-      setWinnerStr("Simulation finished. Board reordered based on preference weight (Tie broken).");
+      setStatusBanner("Board reordered by preference weight.");
     }
   };
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "2rem" }}>
-      {/* The URL Submitter Section */}
-      <div className="glass-panel animate-in" style={{ padding: "2rem" }}>
-        <h2 style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "1rem" }}>
-          Brainstorm Hub <Sparkles size={20} color="var(--accent-primary)" />
-        </h2>
-        <p>Paste TikToks, YouTube videos, or Instagram posts below to drop them onto the group board.</p>
+  const handleGenerateAgendaTop3 = async () => {
+    if (!canEditAgenda || bordaStats.ranked.length === 0) return;
+    setGeneratingAgenda(true);
+    try {
+      const { data: existing, error: exErr } = await supabase
+        .from("agenda_items")
+        .select("idea_id, order_index")
+        .eq("event_id", eventId)
+        .order("order_index", { ascending: false });
 
-        {canContribute ? (
-          <form onSubmit={handleIdeaSubmit} style={{ display: "flex", gap: "1rem", marginTop: "1rem" }}>
-            <div style={{ flex: 1, position: "relative" }}>
-              <div style={{ position: "absolute", left: "16px", top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)" }}>
-                <MessageSquare size={18} />
-              </div>
+      if (exErr) throw exErr;
+
+      const existingIds = new Set((existing || []).map((e) => e.idea_id));
+      let nextOrder = existing && existing.length > 0 ? existing[0].order_index + 1 : 0;
+
+      const toInsert = bordaStats.ranked
+        .slice(0, 3)
+        .filter((idea) => !existingIds.has(idea.id))
+        .map((idea) => ({
+          event_id: eventId,
+          idea_id: idea.id,
+          duration_mins: 60,
+          order_index: nextOrder++,
+        }));
+
+      if (toInsert.length === 0) {
+        toast({
+          variant: "info",
+          title: "Already scheduled",
+          description: "Your top 3 ranked picks are already in the Agenda tab.",
+        });
+        return;
+      }
+
+      const { error: insErr } = await supabase.from("agenda_items").insert(toInsert);
+      if (insErr) throw insErr;
+
+      toast({
+        variant: "success",
+        code: "AGENDA UPDATED",
+        title: `Added ${toInsert.length} idea(s) to Agenda`,
+        description: "Open the Agenda tab to reorder blocks and set durations.",
+      });
+    } catch (err: unknown) {
+      toast({
+        variant: "error",
+        code: "AGENDA_ERROR",
+        title: "Could not add top picks",
+        description: formatAppError(err),
+      });
+    } finally {
+      setGeneratingAgenda(false);
+    }
+  };
+
+  if (loading) {
+    return <BrainstormContentSkeleton />;
+  }
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
+      {/* Left Primary Column: URL Submitter + Media & Idea Cards (8 cols) */}
+      <section className="lg:col-span-8 flex flex-col gap-gutter-md">
+        <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+          <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+            <div>
+              <span className="font-label text-label-sm text-on-surface-variant">
+                IDEA &amp; MEDIA EXCHANGE
+              </span>
+              <h2 className="font-headline text-headline-md text-on-surface">
+                Unfurl Short-Form Video or Pitch an Idea
+              </h2>
+            </div>
+            <span className="font-mono text-mono-sm text-on-surface-variant">
+              TIKTOK · REELS · SHORTS · TEXT
+            </span>
+          </div>
+
+          {canContribute ? (
+            <form onSubmit={handleIdeaSubmit} className="flex flex-col sm:flex-row gap-gutter-sm">
               <input
+                ref={pitchInputRef}
                 type="text"
-                placeholder="Drop a link or type an idea..."
+                placeholder="Paste TikTok, Instagram Reel, YouTube Shorts URL, or type an activity idea..."
                 required
-                className="input-glass"
-                style={{ paddingLeft: "44px" }}
                 value={inputValue}
                 onChange={(e) => setInputValue(e.target.value)}
+                className="flex-1 rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-sm font-body text-body-md text-on-surface placeholder:text-on-surface-variant"
               />
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="btn-press inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60 shrink-0"
+              >
+                <Plus size={16} aria-hidden="true" />
+                <span>{isSubmitting ? "Unfurling..." : "Submit Pitch"}</span>
+              </button>
+            </form>
+          ) : (
+            <div className="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-status-negotiable-container text-on-status-negotiable-container font-body text-body-sm">
+              <Lock size={14} aria-hidden="true" />
+              <span>View-only mode: only the host or editors can submit ideas or vote.</span>
             </div>
-            <button type="submit" className="btn-primary" disabled={isSubmitting}>
-              {isSubmitting ? "Adding..." : "Drop Idea"} <Plus size={18} />
-            </button>
-          </form>
-        ) : (
-          <div
-            style={{
-              marginTop: "1rem",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "8px",
-              padding: "8px 14px",
-              borderRadius: "10px",
-              background: "rgba(251, 191, 36, 0.12)",
-              border: "1px solid rgba(251, 191, 36, 0.3)",
-              color: "#fbbf24",
-              fontSize: "0.9rem",
+          )}
+
+          {error && (
+            <div
+              role="alert"
+              className="rounded border border-status-busy bg-status-busy-container text-on-status-busy-container px-gutter-md py-gutter-sm font-body text-body-sm flex flex-wrap items-center justify-between gap-gutter-sm"
+            >
+              <div className="flex items-start gap-gutter-xs">
+                <AlertCircle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{error}</span>
+              </div>
+              {failedUnfurlText && (
+                <button
+                  type="button"
+                  onClick={() => submitAsPlainText(failedUnfurlText)}
+                  className="btn-press px-gutter-sm py-gutter-xs rounded-sm border border-status-busy bg-surface-lowest text-on-surface font-label text-label-sm hover:bg-surface-low"
+                >
+                  Convert to Text
+                </button>
+              )}
+            </div>
+          )}
+
+          {statusBanner && (
+            <div
+              role="status"
+              className="rounded border border-status-open bg-status-open-container text-on-status-open-container px-gutter-md py-gutter-sm font-body text-body-sm flex items-center gap-gutter-xs"
+            >
+              <Check size={15} aria-hidden="true" />
+              <span>{statusBanner}</span>
+            </div>
+          )}
+
+          {/* Filter & Borda Legend Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-gutter-sm pt-gutter-xs border-t border-outline-variant">
+            <div className="inline-flex items-center gap-gutter-xs">
+              <button
+                type="button"
+                onClick={() => setFilterKind("all")}
+                className={`btn-press px-gutter-sm py-gutter-xs rounded-sm font-label text-label-sm ${
+                  filterKind === "all"
+                    ? "bg-surface-container text-on-surface border border-outline-variant"
+                    : "text-on-surface-variant hover:text-on-surface"
+                }`}
+              >
+                All ({ideas.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterKind("links")}
+                className={`btn-press px-gutter-sm py-gutter-xs rounded-sm font-label text-label-sm ${
+                  filterKind === "links"
+                    ? "bg-surface-container text-on-surface border border-outline-variant"
+                    : "text-on-surface-variant hover:text-on-surface"
+                }`}
+              >
+                Video &amp; Links ({linkIdeasCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterKind("text")}
+                className={`btn-press px-gutter-sm py-gutter-xs rounded-sm font-label text-label-sm ${
+                  filterKind === "text"
+                    ? "bg-surface-container text-on-surface border border-outline-variant"
+                    : "text-on-surface-variant hover:text-on-surface"
+                }`}
+              >
+                Text Ideas ({textIdeasCount})
+              </button>
+            </div>
+            <span className="font-mono text-mono-sm text-on-surface-variant">
+              BORDA: 1ST = 3PT · 2ND = 2PT · 3RD = 1PT
+            </span>
+          </div>
+        </div>
+
+        {/* Inline Unfurl Loading Skeleton */}
+        {isSubmitting && isUnfurling && <UnfurlLoadingCard />}
+
+        {/* Submitted Media & Idea Cards Grid or Empty States */}
+        {ideas.length === 0 ? (
+          <EmptyState
+            icon={<Lightbulb size={22} aria-hidden="true" />}
+            kicker="IDEA EXCHANGE EMPTY"
+            title="No Pitches Submitted Yet"
+            description={
+              canContribute
+                ? "Paste a YouTube Short, TikTok, or Instagram Reel link—or pitch a plain-text activity—to kick off ranked voting."
+                : "No ideas have been pitched to this session yet."
+            }
+            action={
+              canContribute
+                ? {
+                    label: "Pitch an Idea ↑",
+                    onClick: () => pitchInputRef.current?.focus(),
+                  }
+                : undefined
+            }
+          />
+        ) : filteredIdeas.length === 0 ? (
+          <EmptyState
+            icon={<Filter size={20} aria-hidden="true" />}
+            kicker="FILTER APPLIED"
+            title="No Pitches Match This Filter"
+            description="Switch back to All to view every submitted link and text pitch."
+            action={{
+              label: "Show All Pitches",
+              onClick: () => setFilterKind("all"),
             }}
-          >
-            <Lock size={15} /> View-only mode: only the host or editors can submit ideas or vote.
+          />
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-md items-stretch">
+            {filteredIdeas.map((idea) => {
+              const myVote = votes.find(
+                (v) => v.idea_id === idea.id && v.participant_id === participantId
+              );
+              const points = bordaStats.pointsByIdea[idea.id] || 0;
+              const boardPos = bordaStats.positionMap[idea.id] || 0;
+
+              return (
+                <IdeaCard
+                  key={idea.id}
+                  idea={idea}
+                  participantId={participantId}
+                  eventId={eventId}
+                  currentRank={myVote ? getVoteRank(myVote) : undefined}
+                  maxRank={ideas.length}
+                  occupiedRanks={votes
+                    .filter((v) => v.participant_id === participantId)
+                    .map((v) => getVoteRank(v))
+                    .filter((r) => r > 0)}
+                  bordaPoints={points}
+                  boardPosition={boardPos}
+                  canContribute={canContribute}
+                  canEditAgenda={canEditAgenda}
+                  isHost={isHost}
+                  onUpdated={(updated) => {
+                    setIdeas((prev) =>
+                      prev.map((item) => (item.id === updated.id ? updated : item))
+                    );
+                  }}
+                  onRequestDelete={(target) => setDeletingIdea(target)}
+                />
+              );
+            })}
           </div>
         )}
+      </section>
 
-        {error && (
-          <p style={{ color: "#fca5a5", marginTop: "1rem", display: "flex", alignItems: "center", gap: "6px", fontSize: "0.9rem" }}>
-            <AlertCircle size={16} /> {error}
-          </p>
-        )}
-      </div>
-
-      {/* Tally Runoff Voting */}
-      {ideas.length > 0 && (
-        <div className="glass-panel animate-in" style={{ padding: "1.5rem", background: "var(--subtle-gray)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div>
-            <h3 style={{ margin: "0 0 5px 0", color: "var(--text-main)", display: "flex", alignItems: "center", gap: "8px" }}>
-              Find best ideas <Check size={18} color="var(--accent-secondary)" />
-            </h3>
-            <p style={{ margin: 0, fontSize: "0.85rem", color: "var(--text-muted)" }}>
-              Rank ideas 1, 2, 3... then calculate the winner!
-            </p>
+      {/* Right Intelligence Rail */}
+      <aside className="lg:col-span-4 flex flex-col gap-gutter-lg">
+        {/* Borda Count Consensus Leaderboard */}
+        <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+          <div className="flex items-center justify-between gap-gutter-sm">
+            <div>
+              <span className="font-label text-label-sm text-on-surface-variant">
+                BORDA COUNT CONSENSUS
+              </span>
+              <h2 className="font-headline text-headline-md text-on-surface">Top Ranked Picks</h2>
+            </div>
+            <span
+              role="status"
+              className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm tabular-nums"
+            >
+              {bordaStats.voterCount} VOTED
+            </span>
           </div>
-          <button className="btn-primary" onClick={handleTallyVotes}>
-            Tally Votes
-          </button>
-        </div>
-      )}
 
-      {winnerStr && (
-        <div style={{ background: "rgba(251, 191, 36, 0.15)", border: "1px solid #fbbf24", padding: "16px", borderRadius: "12px", color: "#fbbf24", fontSize: "1.2rem", fontWeight: "bold", textAlign: "center", animation: "slideUpFade 0.3s" }}>
-          {winnerStr}
-        </div>
-      )}
+          {bordaStats.ranked.length === 0 ? (
+            <div className="rounded border border-dashed border-outline-variant p-gutter-md text-center font-body text-body-sm text-on-surface-variant">
+              Submit and rank ideas on the board to see consensus leaders appear here.
+            </div>
+          ) : (
+            <ol className="flex flex-col gap-gutter-sm">
+              {bordaStats.ranked.slice(0, 3).map((item, idx) => {
+                const pts = bordaStats.pointsByIdea[item.id] || 0;
+                const firsts = bordaStats.firstChoiceByIdea[item.id] || 0;
+                return (
+                  <li
+                    key={item.id}
+                    className={`rounded-md p-gutter-md flex items-center justify-between gap-gutter-sm border ${
+                      idx === 0 && pts > 0
+                        ? "bg-surface-low border-status-open"
+                        : "bg-surface-lowest border-outline-variant"
+                    }`}
+                  >
+                    <div className="flex flex-col gap-gutter-xs min-w-0">
+                      <span className="font-title text-title-sm text-on-surface truncate">
+                        #{idx + 1} · {item.title}
+                      </span>
+                      <span className="font-body text-body-sm text-on-surface-variant">
+                        {firsts} first-choice {firsts === 1 ? "vote" : "votes"} ·{" "}
+                        {item.provider_name || "Idea"}
+                      </span>
+                    </div>
+                    <span
+                      className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums shrink-0 ${
+                        idx === 0 && pts > 0
+                          ? "bg-status-open text-on-status-open"
+                          : idx === 1 && pts > 0
+                          ? "bg-status-open-container text-on-status-open-container"
+                          : "bg-status-negotiable-container text-on-status-negotiable-container"
+                      }`}
+                    >
+                      {pts} PTS
+                    </span>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
 
-      {/* The Dynamic Ideas Board */}
-      {ideas.length > 0 && (
-        <div className="columns-1 md:columns-2 lg:columns-3 gap-6 space-y-6">
-          {ideas.map((idea, idx) => {
-            const myVote = votes.find(
-              (v) => v.idea_id === idea.id && v.participant_id === participantId
-            );
-            const placeIndex = talliedRanking ? talliedRanking.indexOf(idea.id) : -1;
+          {ideas.length > 0 && (
+            <div className="flex flex-col gap-gutter-xs">
+              {canEditAgenda && (
+                <button
+                  type="button"
+                  disabled={generatingAgenda || bordaStats.ranked.length === 0}
+                  onClick={handleGenerateAgendaTop3}
+                  className="btn-press w-full py-gutter-sm px-gutter-md rounded bg-primary text-on-primary hover:opacity-90 disabled:opacity-50 flex items-center justify-center gap-gutter-xs font-label text-label-lg"
+                >
+                  <Sparkles size={15} aria-hidden="true" />
+                  <span>
+                    {generatingAgenda ? "Adding to Agenda..." : "Generate Agenda from Top 3"}
+                  </span>
+                </button>
+              )}
 
-            return (
-              <IdeaCard
-                key={idea.id}
-                idea={idea}
-                idx={idx}
-                participantId={participantId}
-                eventId={eventId}
-                currentRank={myVote ? getVoteRank(myVote) : undefined}
-                maxRank={ideas.length}
-                occupiedRanks={votes
-                  .filter((v) => v.participant_id === participantId)
-                  .map((v) => getVoteRank(v))
-                  .filter((r) => r > 0)}
-                placeIndex={placeIndex}
-                canContribute={canContribute}
-                canEditAgenda={canEditAgenda}
-                isHost={isHost}
-                onUpdated={(updated) => {
-                  setIdeas((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
-                }}
-                onDeleted={(deletedId) => {
-                  setIdeas((prev) => prev.filter((item) => item.id !== deletedId));
-                  setTalliedRanking((prev) =>
-                    prev ? prev.filter((id) => id !== deletedId) : null
-                  );
-                }}
-              />
-            );
-          })}
-        </div>
-      )}
+              <button
+                type="button"
+                onClick={handleTallyVotes}
+                className="btn-press w-full py-gutter-xs px-gutter-md rounded bg-surface-lowest text-on-surface border border-outline-variant hover:bg-surface-low flex items-center justify-center gap-gutter-xs font-label text-label-lg"
+              >
+                <ListChecks size={15} aria-hidden="true" />
+                <span>Sort Board by Runoff Consensus</span>
+              </button>
+            </div>
+          )}
+        </section>
+
+        {/* Your Active Ballot Summary */}
+        <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-sm">
+          <div className="flex items-center justify-between">
+            <span className="font-label text-label-sm text-on-surface-variant">
+              YOUR ACTIVE BALLOT
+            </span>
+            <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
+              {myBallot.length} RANKED
+            </span>
+          </div>
+
+          {myBallot.length === 0 ? (
+            <div className="rounded border border-dashed border-outline-variant p-gutter-md text-center font-body text-body-sm text-on-surface-variant">
+              Click 1st, 2nd, or 3rd on any pitch card to cast your ranked ballot.
+            </div>
+          ) : (
+            <ul className="divide-y divide-outline-variant">
+              {myBallot.map(({ rank, idea }) => (
+                <li
+                  key={idea!.id}
+                  className="py-gutter-xs flex items-center justify-between gap-gutter-sm"
+                >
+                  <span className="font-body text-body-sm text-on-surface truncate">
+                    #{rank} · {idea!.title}
+                  </span>
+                  <span className="font-mono text-mono-sm text-on-surface-variant shrink-0">
+                    {bordaPointsForRank(rank)} PT
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </aside>
+
+      {/* Confirm Delete Idea Dialog */}
+      <ConfirmDialog
+        open={Boolean(deletingIdea)}
+        variant="danger"
+        kicker="DELETE PITCH"
+        title={deletingIdea ? `Delete "${deletingIdea.title}"?` : "Delete Pitch?"}
+        description="This removes the idea and any votes cast for it from the brainstorm board."
+        confirmLabel="Delete Pitch"
+        loading={deletingLoading}
+        onConfirm={confirmDeleteIdea}
+        onCancel={() => setDeletingIdea(null)}
+      />
     </div>
   );
 }
 
 function IdeaCard({
   idea,
-  idx,
   participantId,
   eventId,
   currentRank,
   maxRank,
   occupiedRanks,
-  placeIndex,
+  bordaPoints,
+  boardPosition,
   canContribute,
   canEditAgenda,
   isHost,
   onUpdated,
-  onDeleted,
+  onRequestDelete,
 }: {
   idea: BrainstormIdea;
-  idx: number;
   participantId: string;
   eventId: string;
   currentRank?: number;
   maxRank: number;
   occupiedRanks: number[];
-  placeIndex: number;
+  bordaPoints: number;
+  boardPosition: number;
   canContribute: boolean;
   canEditAgenda: boolean;
   isHost: boolean;
   onUpdated: (updated: BrainstormIdea) => void;
-  onDeleted: (deletedId: string) => void;
+  onRequestDelete: (idea: BrainstormIdea) => void;
 }) {
+  const { toast } = useToast();
   const [isEditing, setIsEditing] = useState(false);
   const [editDesc, setEditDesc] = useState(idea.description || "");
   const [editTitle, setEditTitle] = useState(idea.title || "");
   const [editImage, setEditImage] = useState(idea.image_url || "");
+  const [editError, setEditError] = useState<string | null>(null);
+  const [isSyncingVote, setIsSyncingVote] = useState(false);
 
   const canModify = canContribute && (idea.participant_id === participantId || isHost);
   const safeImageUrl = sanitizeHttpUrl(idea.image_url);
   const safeLinkUrl = sanitizeHttpUrl(idea.url);
+  const isLeader = boardPosition === 1 && bordaPoints > 0;
 
   const handleSave = async () => {
+    setEditError(null);
     const trimmedImg = editImage.trim();
     if (trimmedImg && !isSafeHttpUrl(trimmedImg)) {
-      alert("Image URL must start with http:// or https://");
+      setEditError("Image URL must start with http:// or https://");
+      return;
+    }
+
+    if (!editTitle.trim()) {
+      setEditError("Title cannot be empty.");
       return;
     }
 
     if (
       editDesc === (idea.description || "") &&
-      editTitle === (idea.title || "") &&
+      editTitle.trim() === (idea.title || "") &&
       trimmedImg === (idea.image_url || "")
     ) {
       setIsEditing(false);
@@ -416,7 +905,7 @@ function IdeaCard({
       .from("brainstorm_ideas")
       .update({
         description: editDesc,
-        title: editTitle,
+        title: editTitle.trim(),
         image_url: sanitizedImg,
       })
       .eq("id", idea.id);
@@ -425,32 +914,36 @@ function IdeaCard({
       onUpdated({
         ...idea,
         description: editDesc,
-        title: editTitle,
+        title: editTitle.trim(),
         image_url: sanitizedImg,
       });
       setIsEditing(false);
+      toast({
+        variant: "success",
+        title: "Pitch updated",
+      });
     } else {
-      alert("Failed to save changes: " + error.message);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!confirm("Delete this idea from the brainstorm board?")) return;
-    const { error } = await supabase.from("brainstorm_ideas").delete().eq("id", idea.id);
-    if (!error) {
-      onDeleted(idea.id);
-    } else {
-      alert("Failed to delete idea: " + error.message);
+      setEditError(formatAppError(error, "Failed to save changes."));
     }
   };
 
   const handleAddToAgenda = async () => {
-    const { data: existing } = await supabase
+    const { data: existing, error: fetchErr } = await supabase
       .from("agenda_items")
       .select("order_index")
       .eq("event_id", eventId)
       .order("order_index", { ascending: false })
       .limit(1);
+
+    if (fetchErr) {
+      toast({
+        variant: "error",
+        code: "AGENDA_ERROR",
+        title: "Could not read agenda",
+        description: formatAppError(fetchErr),
+      });
+      return;
+    }
 
     const nextOrder = existing && existing.length > 0 ? existing[0].order_index + 1 : 0;
 
@@ -462,72 +955,103 @@ function IdeaCard({
         order_index: nextOrder,
       },
     ]);
-    if (error) alert("Failed to add to agenda: " + error.message);
-    else alert("Added to Agenda!");
+
+    if (error) {
+      toast({
+        variant: "error",
+        code: "AGENDA_ERROR",
+        title: "Failed to add to agenda",
+        description: formatAppError(error),
+      });
+    } else {
+      toast({
+        variant: "success",
+        code: "ADDED",
+        title: "Added to Agenda",
+        description: `"${idea.title}" was appended to the timeline.`,
+      });
+    }
+  };
+
+  const handleVote = async (rank: number) => {
+    if (!canContribute) return;
+    setIsSyncingVote(true);
+    try {
+      if (currentRank === rank || rank === 0) {
+        const { error } = await supabase
+          .from("idea_votes")
+          .delete()
+          .eq("idea_id", idea.id)
+          .eq("participant_id", participantId);
+        if (error) throw error;
+      } else {
+        if (occupiedRanks.includes(rank)) {
+          await supabase
+            .from("idea_votes")
+            .delete()
+            .eq("participant_id", participantId)
+            .eq("event_id", eventId)
+            .eq("rank_value", rank);
+        }
+
+        const { error } = await supabase.from("idea_votes").upsert(
+          {
+            idea_id: idea.id,
+            participant_id: participantId,
+            event_id: eventId,
+            rank_value: rank,
+          },
+          { onConflict: "idea_id, participant_id" }
+        );
+        if (error) throw error;
+      }
+    } catch (e: unknown) {
+      toast({
+        variant: "error",
+        code: "VOTE_FAILED",
+        title: "Could not cast vote",
+        description: formatAppError(e),
+      });
+    } finally {
+      setIsSyncingVote(false);
+    }
   };
 
   return (
-    <div className={`bg-surface-bg border border-[var(--border-subtle)] rounded-2xl delay-${(idx % 3) + 1} animate-in flex flex-col overflow-hidden relative shadow-lg break-inside-avoid hover:shadow-xl transition-shadow duration-300`}>
-      {/* Tally Badge Overlay */}
-      {placeIndex >= 0 && (
-        <div
-          style={{
-            position: "absolute",
-            top: "10px",
-            left: "10px",
-            zIndex: 10,
-            background:
-              placeIndex === 0
-                ? "linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%)"
-                : placeIndex === 1
-                ? "linear-gradient(135deg, #e5e7eb 0%, #9ca3af 100%)"
-                : placeIndex === 2
-                ? "linear-gradient(135deg, #fcd34d 0%, #b45309 100%)"
-                : "rgba(0,0,0,0.6)",
-            color: placeIndex < 3 ? "#000" : "#fff",
-            padding: "6px 12px",
-            borderRadius: "12px",
-            fontWeight: "bold",
-            fontSize: "0.9rem",
-            boxShadow: "0 4px 6px rgba(0,0,0,0.1)",
-            border: placeIndex < 3 ? "2px solid #fff" : "1px solid rgba(255,255,255,0.2)",
-          }}
-        >
-          {placeIndex === 0
-            ? "1st Place"
-            : placeIndex === 1
-            ? "2nd Place"
-            : placeIndex === 2
-            ? "3rd Place"
-            : `#${placeIndex + 1} Place`}
-        </div>
-      )}
-
-      {/* Unfurled Media Image Header */}
-      {safeImageUrl ? (
-        /* eslint-disable-next-line @next/next/no-img-element */
-        <img src={safeImageUrl} alt={idea.title} className="w-full h-[220px] object-cover" />
-      ) : (
-        <div className="h-[220px] bg-[var(--subtle-gray)] flex items-center justify-center text-text-muted font-medium">
-          No Preview
-        </div>
-      )}
-
-      {/* Meta Content Section */}
-      <div className="p-6 flex flex-col gap-3 flex-1 bg-black/20">
-        <div className="flex justify-between items-start gap-2">
-          <div className="flex items-center gap-2">
-            {idea.provider_name && (
-              <span className="text-xs uppercase tracking-widest text-accent-secondary font-bold">
-                {idea.provider_name}
-              </span>
+    <article
+      className={`bg-surface-lowest border ${
+        isLeader ? "border-status-open" : "border-outline-variant"
+      } rounded-md p-gutter-md flex flex-col justify-between gap-gutter-md`}
+    >
+      <div className="flex flex-col gap-gutter-sm">
+        <header className="flex items-center justify-between gap-gutter-xs">
+          <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm uppercase truncate max-w-[160px]">
+            {safeLinkUrl ? (
+              <Video size={13} aria-hidden="true" />
+            ) : (
+              <FileText size={13} aria-hidden="true" />
             )}
-          </div>
-          <div style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+            <span className="truncate">{idea.provider_name || (safeLinkUrl ? "LINK" : "TEXT")}</span>
+          </span>
+
+          <div className="flex items-center gap-gutter-xs shrink-0">
+            <span
+              className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums ${
+                isLeader
+                  ? "bg-status-open text-on-status-open"
+                  : bordaPoints > 0 && boardPosition <= 3
+                  ? "bg-status-open-container text-on-status-open-container"
+                  : "bg-surface-container text-on-surface-variant"
+              }`}
+            >
+              {bordaPoints} PTS{bordaPoints > 0 ? ` · #${boardPosition}` : ""}
+            </span>
+
             {canEditAgenda && (
               <button
+                type="button"
                 onClick={handleAddToAgenda}
-                className="bg-transparent hover:bg-teal-400/10 border border-[var(--border-subtle)] text-accent-secondary cursor-pointer px-2 py-1 rounded-2xl transition-colors text-xs font-bold"
+                className="btn-press px-gutter-sm py-gutter-xs rounded-sm border border-outline-variant bg-surface-lowest text-on-surface hover:bg-surface-low font-label text-label-sm"
                 title="Add to Agenda"
               >
                 + Agenda
@@ -537,195 +1061,173 @@ function IdeaCard({
             {canModify && !isEditing && (
               <>
                 <button
+                  type="button"
                   onClick={() => {
+                    setEditError(null);
                     setEditDesc(idea.description || "");
                     setEditTitle(idea.title || "");
                     setEditImage(idea.image_url || "");
                     setIsEditing(true);
                   }}
-                  className="bg-transparent border-none text-[var(--text-muted)] hover:text-[var(--text-main)] cursor-pointer p-1 rounded transition-colors"
+                  className="btn-press p-gutter-xs rounded text-on-surface-variant hover:text-on-surface hover:bg-surface-low"
                   title="Edit Idea"
+                  aria-label="Edit Idea"
                 >
-                  <Edit2 size={16} />
+                  <Edit2 size={14} />
                 </button>
                 <button
-                  onClick={handleDelete}
-                  className="bg-transparent border-none text-[var(--text-muted)] hover:text-red-400 cursor-pointer p-1 rounded transition-colors"
+                  type="button"
+                  onClick={() => onRequestDelete(idea)}
+                  className="btn-press p-gutter-xs rounded text-on-surface-variant hover:text-status-busy hover:bg-status-busy-container"
                   title="Delete Idea"
+                  aria-label="Delete Idea"
                 >
-                  <Trash2 size={16} />
+                  <Trash2 size={14} />
                 </button>
               </>
             )}
           </div>
-        </div>
+        </header>
 
-        <h3 style={{ fontSize: "1.15rem", fontWeight: 700, margin: 0, color: "var(--text-main)", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-          {safeLinkUrl ? (
-            <a href={safeLinkUrl} target="_blank" rel="noopener noreferrer" style={{ color: "inherit", textDecoration: "none" }}>
-              {idea.title}
-            </a>
-          ) : (
-            <span>{idea.title}</span>
-          )}
-        </h3>
+        {safeImageUrl && (
+          <div className="rounded border border-outline-variant overflow-hidden bg-surface-low h-40">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src={safeImageUrl} alt={idea.title} className="w-full h-full object-cover" />
+          </div>
+        )}
 
         {isEditing ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem", marginTop: "0.5rem", animation: "slideUpFade 0.2s" }}>
+          <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex flex-col gap-gutter-sm">
+            {editError && (
+              <div
+                role="alert"
+                className="rounded border border-status-busy bg-status-busy-container text-on-status-busy-container px-gutter-sm py-gutter-xs font-body text-body-sm"
+              >
+                {editError}
+              </div>
+            )}
             <input
-              className="input-glass"
               value={editTitle}
               onChange={(e) => setEditTitle(e.target.value)}
-              style={{ fontSize: "1.05rem", fontWeight: "bold", padding: "10px", margin: 0, width: "100%" }}
               placeholder="Idea Title..."
+              className="w-full rounded border border-outline-variant bg-surface-lowest px-gutter-sm py-gutter-xs font-title text-title-sm text-on-surface"
               autoFocus
             />
             <input
-              className="input-glass"
               value={editImage}
               onChange={(e) => setEditImage(e.target.value)}
-              style={{ fontSize: "0.9rem", padding: "10px", margin: 0, width: "100%" }}
               placeholder="Image URL..."
+              className="w-full rounded border border-outline-variant bg-surface-lowest px-gutter-sm py-gutter-xs font-body text-body-sm text-on-surface"
             />
             <textarea
-              className="input-glass"
               value={editDesc}
               onChange={(e) => setEditDesc(e.target.value)}
-              style={{ fontSize: "0.9rem", minHeight: "80px", resize: "vertical", padding: "10px", margin: 0, width: "100%" }}
-              placeholder="Add a description or notes..."
+              placeholder="Add description or notes..."
+              rows={3}
+              className="w-full rounded border border-outline-variant bg-surface-lowest px-gutter-sm py-gutter-xs font-body text-body-sm text-on-surface resize-y"
               onKeyDown={(e) => {
                 if (e.key === "Escape") setIsEditing(false);
               }}
             />
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "0.5rem" }}>
+            <div className="flex justify-end gap-gutter-xs">
               <button
+                type="button"
                 onClick={() => setIsEditing(false)}
-                style={{ background: "transparent", border: "1px solid var(--border-subtle)", color: "var(--text-main)", padding: "6px 12px", borderRadius: "6px", cursor: "pointer", fontSize: "0.85rem" }}
+                className="btn-press px-gutter-sm py-gutter-xs rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface"
               >
                 Cancel
               </button>
               <button
+                type="button"
                 onClick={handleSave}
-                style={{ background: "var(--accent-secondary)", border: "none", color: "var(--text-main)", padding: "6px 12px", borderRadius: "6px", cursor: "pointer", display: "flex", alignItems: "center", gap: "4px", fontSize: "0.85rem" }}
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded bg-primary text-on-primary font-label text-label-sm"
               >
-                <Check size={14} /> Save
+                <Check size={13} /> Save
               </button>
             </div>
           </div>
         ) : (
-          <p style={{ fontSize: "0.95rem", color: "var(--text-muted)", display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden", margin: 0 }}>
-            {idea.description || <span style={{ opacity: 0.5, fontStyle: "italic" }}>No description yet...</span>}
-          </p>
+          <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex flex-col gap-gutter-xs">
+            <h3 className="font-title text-title-sm text-on-surface line-clamp-2">
+              {safeLinkUrl ? (
+                <a
+                  href={safeLinkUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-gutter-xs hover:underline"
+                >
+                  <span>{idea.title}</span>
+                  <ExternalLink size={13} className="shrink-0 text-on-surface-variant" />
+                </a>
+              ) : (
+                <span>{idea.title}</span>
+              )}
+            </h3>
+            <p className="font-body text-body-sm text-on-surface-variant line-clamp-2">
+              {idea.description || "No description provided."}
+            </p>
+          </div>
         )}
       </div>
 
-      {/* Voting Interface Component */}
-      <VotingControls
-        ideaId={idea.id}
-        participantId={participantId}
-        eventId={eventId}
-        currentRank={currentRank}
-        maxRank={maxRank}
-        occupiedRanks={occupiedRanks}
-        canContribute={canContribute}
-      />
-    </div>
-  );
-}
+      {/* Preferential Voting Footer */}
+      <footer className="pt-gutter-sm border-t border-outline-variant flex flex-wrap items-center justify-between gap-gutter-xs">
+        <span className="font-label text-label-sm text-on-surface-variant">YOUR RANK:</span>
+        <div className="inline-flex items-center gap-gutter-xs">
+          {([1, 2, 3] as const).map((rank) => {
+            const selected = currentRank === rank;
+            const activeCls =
+              rank === 1
+                ? "bg-status-open text-on-status-open border-status-open"
+                : rank === 2
+                ? "bg-status-negotiable text-on-status-negotiable border-status-negotiable"
+                : "bg-primary text-on-primary border-primary";
 
-function VotingControls({
-  ideaId,
-  participantId,
-  eventId,
-  currentRank,
-  maxRank,
-  occupiedRanks,
-  canContribute,
-}: {
-  ideaId: string;
-  participantId: string;
-  eventId: string;
-  currentRank?: number;
-  maxRank: number;
-  occupiedRanks: number[];
-  canContribute: boolean;
-}) {
-  const [isSyncing, setIsSyncing] = useState(false);
+            return (
+              <button
+                key={rank}
+                type="button"
+                disabled={isSyncingVote || !canContribute}
+                onClick={() => handleVote(rank)}
+                className={`btn-press px-gutter-sm py-gutter-xs rounded-sm border font-mono text-mono-sm disabled:opacity-50 disabled:cursor-not-allowed ${
+                  selected
+                    ? activeCls
+                    : "bg-surface-container text-on-surface-variant border-outline-variant hover:text-on-surface"
+                }`}
+              >
+                {rank === 1
+                  ? selected
+                    ? "1st (3pt)"
+                    : "1st"
+                  : rank === 2
+                  ? selected
+                    ? "2nd (2pt)"
+                    : "2nd"
+                  : selected
+                  ? "3rd (1pt)"
+                  : "3rd"}
+              </button>
+            );
+          })}
 
-  const handleVote = async (rank: number) => {
-    if (!canContribute) return;
-    setIsSyncing(true);
-    if (currentRank === rank) {
-      const { error } = await supabase
-        .from("idea_votes")
-        .delete()
-        .eq("idea_id", ideaId)
-        .eq("participant_id", participantId);
-      if (error) alert("Error un-ranking: " + error.message);
-    } else {
-      try {
-        if (rank !== 0 && occupiedRanks.includes(rank)) {
-          await supabase
-            .from("idea_votes")
-            .delete()
-            .eq("participant_id", participantId)
-            .eq("event_id", eventId)
-            .eq("rank_value", rank);
-        }
-
-        if (rank === 0) {
-          const { error } = await supabase
-            .from("idea_votes")
-            .delete()
-            .eq("idea_id", ideaId)
-            .eq("participant_id", participantId);
-          if (error) throw error;
-        } else {
-          const { error } = await supabase.from("idea_votes").upsert(
-            {
-              idea_id: ideaId,
-              participant_id: participantId,
-              event_id: eventId,
-              rank_value: rank,
-            },
-            { onConflict: "idea_id, participant_id" }
-          );
-          if (error) throw error;
-        }
-      } catch (e: unknown) {
-        alert("Error casting vote: " + (e instanceof Error ? e.message : "Unknown error"));
-      }
-    }
-    setIsSyncing(false);
-  };
-
-  return (
-    <div className={`p-4 border-t border-[var(--border-subtle)] flex justify-between items-center transition-colors duration-300 ${currentRank === 1 ? "bg-neon-lime/10" : "bg-black/30"}`}>
-      <span className="text-sm text-text-muted font-medium">Rank Choice:</span>
-      <select
-        disabled={isSyncing || !canContribute}
-        value={currentRank || 0}
-        onChange={(e) => handleVote(Number(e.target.value))}
-        className={`px-3 py-2 rounded-lg text-sm font-bold outline-none border transition-colors ${
-          !canContribute ? "cursor-not-allowed opacity-60" : "cursor-pointer"
-        } ${
-          currentRank === 1
-            ? "bg-neon-lime text-black border-neon-lime shadow-[0_0_15px_rgba(57,255,20,0.4)]"
-            : "bg-[rgba(128,128,128,0.1)] text-text-main border-[var(--border-subtle)]"
-        }`}
-      >
-        <option value={0} style={{ color: "black", fontWeight: "normal" }}>
-          -- Blank --
-        </option>
-        {Array.from({ length: maxRank }, (_, i) => i + 1).map((n) => {
-          const inUse = n !== currentRank && occupiedRanks.includes(n);
-          return (
-            <option key={n} value={n} style={{ color: "black" }}>
-              {inUse ? `Rank ${n} (Swap)` : `#${n} Choice`}
-            </option>
-          );
-        })}
-      </select>
-    </div>
+          {maxRank > 3 && (
+            <select
+              aria-label="Additional rank choice"
+              disabled={isSyncingVote || !canContribute}
+              value={currentRank && currentRank > 3 ? currentRank : 0}
+              onChange={(e) => handleVote(Number(e.target.value))}
+              className="px-gutter-xs py-gutter-xs rounded-sm border border-outline-variant bg-surface-container font-mono text-mono-sm text-on-surface disabled:opacity-50"
+            >
+              <option value={0}>More</option>
+              {Array.from({ length: maxRank - 3 }, (_, i) => i + 4).map((n) => (
+                <option key={n} value={n}>
+                  #{n}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      </footer>
+    </article>
   );
 }

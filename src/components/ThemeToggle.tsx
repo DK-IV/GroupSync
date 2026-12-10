@@ -15,22 +15,29 @@ export function ThemeToggle() {
   );
 
   if (!mounted) {
-    return <div className="w-[46px] h-[46px] fixed bottom-6 right-6" />;
+    return <div className="fixed bottom-5 right-5 h-[34px] w-[82px]" />;
   }
 
   const isDark = resolvedTheme === "dark";
 
   return (
     <button
+      type="button"
       onClick={() => setTheme(isDark ? "light" : "dark")}
-      className="fixed bottom-6 right-6 p-3 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-main)] shadow-xl hover:scale-110 transition-all z-50 flex items-center justify-center glass-panel"
+      className="fixed bottom-5 right-5 z-50 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant text-on-surface shadow-sm hover:bg-surface-low transition-colors duration-state-change font-mono text-mono-sm"
       aria-label="Toggle Theme"
-      title="Toggle Theme"
+      title="Toggle Light / Dark Theme"
     >
       {isDark ? (
-        <Sun size={20} className="text-amber-400" />
+        <>
+          <Sun size={14} className="text-status-negotiable" />
+          <span>LIGHT</span>
+        </>
       ) : (
-        <Moon size={20} className="text-slate-800" />
+        <>
+          <Moon size={14} className="text-primary" />
+          <span>DARK</span>
+        </>
       )}
     </button>
   );

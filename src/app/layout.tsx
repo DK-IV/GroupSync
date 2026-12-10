@@ -1,22 +1,32 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Wix_Madefor_Display, Instrument_Sans, Spline_Sans_Mono } from "next/font/google";
 import "./globals.css";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { ToastProvider } from "@/components/ToastProvider";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
+const wixDisplay = Wix_Madefor_Display({
+  variable: "--font-display",
+  weight: ["500", "600", "700"],
   subsets: ["latin"],
 });
 
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
+const instrumentSans = Instrument_Sans({
+  variable: "--font-body",
+  weight: ["400", "500", "600", "700"],
+  subsets: ["latin"],
+});
+
+const splineMono = Spline_Sans_Mono({
+  variable: "--font-mono",
+  weight: ["400", "500", "600"],
   subsets: ["latin"],
 });
 
 export const metadata: Metadata = {
-  title: "GroupSync - Plan Together",
-  description: "A collaborative workspace for group event planning, availability aggregation, and brainstorming.",
+  title: "GroupSync — Collaborative Scheduling Terminal",
+  description:
+    "A high-contrast collaborative scheduling workspace for availability aggregation, ranked brainstorming, and timeline building.",
 };
 
 export default function RootLayout({
@@ -25,11 +35,17 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" suppressHydrationWarning className={`${geistSans.variable} ${geistMono.variable}`}>
+    <html
+      lang="en"
+      suppressHydrationWarning
+      className={`${wixDisplay.variable} ${instrumentSans.variable} ${splineMono.variable}`}
+    >
       <body>
-        <ThemeProvider attribute="class" defaultTheme="dark" enableSystem>
-          {children}
-          <ThemeToggle />
+        <ThemeProvider attribute="class" defaultTheme="light" enableSystem>
+          <ToastProvider>
+            {children}
+            <ThemeToggle />
+          </ToastProvider>
         </ThemeProvider>
       </body>
     </html>

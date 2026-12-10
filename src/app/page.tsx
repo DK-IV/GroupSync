@@ -1,127 +1,258 @@
-import { Calendar, Users, Zap, Link as LinkIcon } from "lucide-react";
+import {
+  CandlestickChart,
+  Calendar,
+  Users,
+  Zap,
+  Link as LinkIcon,
+  ArrowRight,
+  ShieldCheck,
+} from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
+import { BackButton } from "@/components/BackButton";
 
-// Home page component: the main entry point to GroupSync
+const FEATURES = [
+  {
+    kicker: "MODULE 00 · HOST TERMINAL",
+    title: "Centralized Session Dashboard",
+    description:
+      "Launch planning rooms from a crisp multi-session ledger. Configure guest permission modes, copy invite links in one click, and track active participation across devices.",
+    image: "/showcase/dashboard.png",
+    alt: "GroupSync Host Dashboard",
+    width: 1024,
+    height: 455,
+    icon: Users,
+    badge: "FULL EDIT · SUGGESTION · VIEW ONLY",
+  },
+  {
+    kicker: "MODULE 01 · COMMUNAL LIQUIDITY GRID",
+    title: "Availability Aggregation & Best Time Engine",
+    description:
+      "Sync busy blocks from Google Calendar with event titles stripped by default, paint Open or Negotiable time windows, and surface the top 3 optimal equilibrium slots.",
+    image: "/showcase/calendar.png",
+    alt: "Communal Availability Calendar",
+    width: 1024,
+    height: 656,
+    icon: Calendar,
+    badge: "PRIVACY BY DEFAULT · LIVE SYNC",
+  },
+  {
+    kicker: "MODULE 02 · IDEA & MEDIA EXCHANGE",
+    title: "Short-Form Video Unfurling & Ranked Voting",
+    description:
+      "Paste YouTube, TikTok, and Instagram links alongside text ideas. Participants rank their top choices and Borda/runoff scoring establishes group consensus.",
+    image: "/showcase/brainstorm.png",
+    alt: "Brainstorming Hub",
+    width: 1024,
+    height: 669,
+    icon: LinkIcon,
+    badge: "RANKED CHOICE · BORDA CONSENSUS",
+  },
+  {
+    kicker: "MODULE 03 · SCHEDULE EXECUTION",
+    title: "Drag-and-Drop Smart Agenda Builder",
+    description:
+      "Pull top-ranked pitches straight into a sequential run of show. Reorder blocks via drag-and-drop, assign durations, and monitor time-window boundaries live.",
+    image: "/showcase/agenda.png",
+    alt: "Smart Agenda Timeline",
+    width: 1024,
+    height: 460,
+    icon: Zap,
+    badge: "DND-KIT TIMELINE · OVERFLOW ALERTS",
+  },
+];
+
 export default function Home() {
   return (
-    <main className="max-w-[1200px] mx-auto p-8">
-      <header className="text-center py-24 flex flex-col items-center">
-        <h1 className="text-transparent bg-clip-text bg-gradient-to-br from-accent-primary via-accent-secondary to-accent-tertiary text-6xl font-extrabold tracking-tight mb-8 pb-2 animate-in">
-          GroupSync
-        </h1>
-        <p className="animate-in delay-1 text-xl max-w-[600px] mx-auto mb-12 text-text-muted">
-          Effortlessly coordinate your group events. Combine availability, brainstorm ideas,
-          and build the perfect agenda in one stunning workspace.
-        </p>
-        <div className="animate-in delay-2">
-          <Link
-            href="/login"
-            className="bg-gradient-to-br from-accent-primary to-accent-secondary text-white border-none py-4 px-8 rounded-full text-lg font-semibold cursor-pointer transition-all duration-300 hover:-translate-y-1 hover:shadow-[0_8px_24px_rgba(236,72,153,0.4)] relative overflow-hidden inline-flex items-center gap-2"
-          >
-            Create New Event <Zap size={18} />
-          </Link>
+    <div className="min-h-screen flex flex-col bg-surface text-on-surface">
+      {/* Persistent Terminal Top Bar */}
+      <header className="sticky top-0 z-30 bg-surface-lowest border-b border-outline-variant px-gutter-xl py-gutter-md">
+        <div className="max-w-7xl mx-auto flex items-center justify-between gap-gutter-lg">
+          <div className="flex items-center gap-gutter-md">
+            <BackButton fallbackHref="/" />
+            <div className="flex items-center gap-gutter-sm">
+              <div className="w-8 h-8 rounded bg-primary text-on-primary flex items-center justify-center">
+                <CandlestickChart size={18} aria-hidden="true" />
+              </div>
+              <div className="flex flex-col">
+                <span className="font-display text-title-sm text-on-surface leading-none">
+                  GroupSync
+                </span>
+                <span className="font-mono text-mono-sm text-on-surface-variant">
+                  MARKET TERMINAL
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-gutter-sm">
+            <Link
+              href="/login"
+              className="px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low transition-colors duration-state-change"
+            >
+              Host Sign In
+            </Link>
+            <Link
+              href="/login"
+              className="inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change"
+            >
+              <span>Launch Workspace</span>
+              <ArrowRight size={15} aria-hidden="true" />
+            </Link>
+          </div>
         </div>
       </header>
 
-      <section className="flex flex-col gap-32 mt-16 pt-8 pb-32">
-        {/* Feature 1: Dashboard */}
-        <div className="flex flex-col lg:flex-row items-center gap-16 animate-in delay-1">
-          <div className="flex-1 space-y-6 lg:pr-12">
-            <div className="bg-[var(--subtle-gray)] w-16 h-16 rounded-2xl flex items-center justify-center border border-[var(--border-subtle)]">
-              <Users size={32} className="text-accent-secondary" />
+      {/* Hero Section */}
+      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-xl py-section flex flex-col gap-section">
+        <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-xl lg:p-section grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-center">
+          <div className="lg:col-span-7 flex flex-col gap-gutter-lg">
+            <div className="flex flex-wrap items-center gap-gutter-sm">
+              <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm">
+                <span className="w-1.5 h-1.5 rounded-full bg-status-open" />
+                COLLABORATIVE SCHEDULING TERMINAL
+              </span>
+              <span className="font-mono text-mono-sm text-on-surface-variant">
+                NO GUEST SIGN-UP REQUIRED
+              </span>
             </div>
-            <h2 className="text-4xl font-extrabold text-text-main">Your Dashboard</h2>
-            <p className="text-xl text-text-muted leading-relaxed">
-              Launch your events that you need planned from a stunning, centralised dashboard. Add beautiful images to your events and keep track of everything going on across all your devices.
-            </p>
-          </div>
-          <div className="flex-[1.5] w-full">
-            <div className="rounded-[2rem] overflow-hidden border-[4px] border-[var(--subtle-gray)] shadow-[0_20px_50px_rgba(0,0,0,0.5)] rotate-1 hover:rotate-0 transition-transform duration-500 bg-black">
-              <Image
-                src="/showcase/dashboard.png"
-                alt="Unified Dashboard"
-                width={1024}
-                height={455}
-                priority
-                className="w-full h-auto object-cover"
-              />
-            </div>
-          </div>
-        </div>
 
-        {/* Feature 2: Calendar */}
-        <div className="flex flex-col lg:flex-row-reverse items-center gap-16 animate-in delay-2">
-          <div className="flex-1 space-y-6 lg:pl-12">
-            <div className="bg-[var(--subtle-gray)] w-16 h-16 rounded-2xl flex items-center justify-center border border-[var(--border-subtle)]">
-              <Calendar size={32} className="text-accent-primary" />
-            </div>
-            <h2 className="text-4xl font-extrabold text-text-main">Communal Availability</h2>
-            <p className="text-xl text-text-muted leading-relaxed">
-              Stop the endless texting trying to find a weekend that works. Visually stack everyone&apos;s schedules and instantly lock in on the days where everyone is free.
-            </p>
-          </div>
-          <div className="flex-[1.5] w-full">
-            <div className="rounded-[2rem] overflow-hidden border-[4px] border-[var(--subtle-gray)] shadow-[0_20px_50px_rgba(0,0,0,0.5)] -rotate-1 hover:rotate-0 transition-transform duration-500 bg-black">
-              <Image
-                src="/showcase/calendar.png"
-                alt="Availability Calendar"
-                width={1024}
-                height={656}
-                className="w-full h-auto object-cover"
-              />
-            </div>
-          </div>
-        </div>
+            <h1 className="font-display text-display-lg text-on-surface tracking-tight text-balance">
+              Group scheduling, engineered like a live market terminal.
+            </h1>
 
-        {/* Feature 3: Brainstorming */}
-        <div className="flex flex-col lg:flex-row items-center gap-16 animate-in delay-3">
-          <div className="flex-1 space-y-6 lg:pr-12">
-            <div className="bg-[var(--subtle-gray)] w-16 h-16 rounded-2xl flex items-center justify-center border border-[var(--border-subtle)]">
-              <LinkIcon size={32} className="text-accent-tertiary" />
-            </div>
-            <h2 className="text-4xl font-extrabold text-text-main">Visual Brainstorming</h2>
-            <p className="text-xl text-text-muted leading-relaxed">
-              Suggest what to do and throw in YouTube videos, Instagram Reels, and TikToks straight into the brainstorm. Turn your idea list into an interactive visual moodboard equipped with ranked voting!
+            <p className="font-body text-body-md text-on-surface-variant max-w-2xl leading-relaxed">
+              Treat group time as a shared resource. Aggregate Google Calendar availability with
+              privacy by default, rank short-form video pitches with preferential voting, and lock
+              the optimal agenda in one structured workspace.
             </p>
-          </div>
-          <div className="flex-[1.5] w-full">
-            <div className="rounded-[2rem] overflow-hidden border-[4px] border-[var(--subtle-gray)] shadow-[0_20px_50px_rgba(0,0,0,0.5)] rotate-1 hover:rotate-0 transition-transform duration-500 bg-black">
-              <Image
-                src="/showcase/brainstorm.png"
-                alt="Brainstorming Board"
-                width={1024}
-                height={669}
-                className="w-full h-auto object-cover"
-              />
-            </div>
-          </div>
-        </div>
 
-        {/* Feature 4: Smart Agenda */}
-        <div className="flex flex-col lg:flex-row-reverse items-center gap-16 animate-in delay-3">
-          <div className="flex-1 space-y-6 lg:pl-12">
-            <div className="bg-[var(--subtle-gray)] w-16 h-16 rounded-2xl flex items-center justify-center border border-[var(--border-subtle)]">
-              <Zap size={32} className="text-yellow-400" />
-            </div>
-            <h2 className="text-4xl font-extrabold text-text-main">Smart Agendas</h2>
-            <p className="text-xl text-text-muted leading-relaxed">
-              Convert your highest voted ideas into a master schedule instantly. Drag and drop events to create the agenda for the day on a timeline so everyone knows exactly whats happening.
-            </p>
-          </div>
-          <div className="flex-[1.5] w-full">
-            <div className="rounded-[2rem] overflow-hidden border-[4px] border-[var(--subtle-gray)] shadow-[0_20px_50px_rgba(0,0,0,0.5)] -rotate-1 hover:rotate-0 transition-transform duration-500 bg-black">
-              <Image
-                src="/showcase/agenda.png"
-                alt="Smart Agenda Timeline"
-                width={1024}
-                height={460}
-                className="w-full h-auto object-cover"
-              />
+            <div className="flex flex-wrap items-center gap-gutter-md">
+              <Link
+                href="/login"
+                className="inline-flex items-center gap-gutter-sm px-gutter-xl py-gutter-md rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change"
+              >
+                <span>Create New Session</span>
+                <ArrowRight size={16} aria-hidden="true" />
+              </Link>
+              <div className="inline-flex items-center gap-gutter-xs text-body-sm text-on-surface-variant">
+                <ShieldCheck size={16} className="text-status-open" aria-hidden="true" />
+                <span>Calendar titles stripped automatically on import</span>
+              </div>
             </div>
           </div>
-        </div>
-      </section>
-    </main>
+
+          {/* Status Signal Legend Panel */}
+          <div className="lg:col-span-5 bg-surface-low border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+            <div className="flex items-center justify-between border-b border-outline-variant pb-gutter-sm">
+              <span className="font-label text-label-sm text-on-surface-variant">
+                AVAILABILITY SIGNALS
+              </span>
+              <span className="font-mono text-mono-sm text-on-surface-variant">3-STATE MODEL</span>
+            </div>
+
+            <div className="flex flex-col gap-gutter-sm">
+              <div className="bg-surface-lowest border border-outline-variant rounded p-gutter-md flex items-center justify-between gap-gutter-sm">
+                <div className="flex items-center gap-gutter-sm">
+                  <span className="w-2.5 h-2.5 rounded-full bg-status-open shrink-0" />
+                  <div>
+                    <div className="font-title text-title-sm text-on-surface">Open / Preferred</div>
+                    <div className="font-body text-body-sm text-on-surface-variant">
+                      Free capacity ready for consensus
+                    </div>
+                  </div>
+                </div>
+                <span className="px-gutter-sm py-gutter-xs rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm">
+                  OPEN
+                </span>
+              </div>
+
+              <div className="bg-surface-lowest border border-outline-variant rounded p-gutter-md flex items-center justify-between gap-gutter-sm">
+                <div className="flex items-center gap-gutter-sm">
+                  <span className="w-2.5 h-2.5 rounded-full bg-status-negotiable shrink-0" />
+                  <div>
+                    <div className="font-title text-title-sm text-on-surface">Negotiable</div>
+                    <div className="font-body text-body-sm text-on-surface-variant">
+                      Flexible conflict if group aligns
+                    </div>
+                  </div>
+                </div>
+                <span className="px-gutter-sm py-gutter-xs rounded-sm bg-status-negotiable-container text-on-status-negotiable-container font-mono text-mono-sm">
+                  FLEX
+                </span>
+              </div>
+
+              <div className="bg-surface-lowest border border-outline-variant rounded p-gutter-md flex items-center justify-between gap-gutter-sm">
+                <div className="flex items-center gap-gutter-sm">
+                  <span className="w-2.5 h-2.5 rounded-full bg-status-busy shrink-0" />
+                  <div>
+                    <div className="font-title text-title-sm text-on-surface">Definite Busy</div>
+                    <div className="font-body text-body-sm text-on-surface-variant">
+                      Default for imported Google events
+                    </div>
+                  </div>
+                </div>
+                <span className="px-gutter-sm py-gutter-xs rounded-sm bg-status-busy-container text-on-status-busy-container font-mono text-mono-sm">
+                  BUSY
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Feature Modules Grid */}
+        <section className="flex flex-col gap-gutter-xl pb-section">
+          {FEATURES.map((feat, idx) => {
+            const Icon = feat.icon;
+            const reversed = idx % 2 === 1;
+            return (
+              <article
+                key={feat.kicker}
+                className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-xl grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl items-center"
+              >
+                <div
+                  className={`lg:col-span-5 flex flex-col gap-gutter-md ${
+                    reversed ? "lg:order-2" : ""
+                  }`}
+                >
+                  <div className="flex items-center gap-gutter-sm">
+                    <div className="w-9 h-9 rounded bg-surface-low border border-outline-variant flex items-center justify-center text-primary">
+                      <Icon size={18} aria-hidden="true" />
+                    </div>
+                    <span className="font-mono text-mono-sm text-on-surface-variant">
+                      {feat.kicker}
+                    </span>
+                  </div>
+
+                  <h2 className="font-headline text-headline-lg text-on-surface">{feat.title}</h2>
+                  <p className="font-body text-body-md text-on-surface-variant leading-relaxed">
+                    {feat.description}
+                  </p>
+
+                  <div>
+                    <span className="inline-flex px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm">
+                      {feat.badge}
+                    </span>
+                  </div>
+                </div>
+
+                <div className={`lg:col-span-7 ${reversed ? "lg:order-1" : ""}`}>
+                  <div className="rounded border border-outline-variant overflow-hidden bg-surface-low">
+                    <Image
+                      src={feat.image}
+                      alt={feat.alt}
+                      width={feat.width}
+                      height={feat.height}
+                      priority={idx === 0}
+                      className="w-full h-auto object-cover"
+                    />
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </section>
+      </main>
+    </div>
   );
 }
