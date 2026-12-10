@@ -344,7 +344,27 @@ export default function EventPlanningRoom() {
         const joined = rpcRows[0] as ParticipantRecord & {
           has_pin?: boolean;
           resumed?: boolean;
+          error_code?: string | null;
+          error_message?: string | null;
         };
+
+        if (joined.error_code) {
+          const msg = joined.error_message || "Could not verify guest passcode.";
+          setGuestError(msg);
+          if (joined.error_code === "PIN_REQUIRED" || joined.error_code === "INVALID_PIN") {
+            guestPinInputRef.current?.focus();
+          }
+          toast({
+            variant: "error",
+            code: joined.error_code,
+            title:
+              joined.error_code === "PIN_LOCKED"
+                ? "Passcode temporarily locked"
+                : "Passcode required",
+            description: msg,
+          });
+          return;
+        }
 
         await supabase.auth.updateUser({
           data: { full_name: joined.guest_name || trimmedName },
@@ -1024,13 +1044,21 @@ export default function EventPlanningRoom() {
               </button>
             </form>
 
-            <div className="pt-gutter-sm border-t border-outline-variant flex items-center justify-between">
+            <div className="pt-gutter-sm border-t border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm">
               <span className="font-mono text-mono-sm text-on-surface-variant">
                 SESSION ID: {eventId.slice(0, 8).toUpperCase()}
               </span>
-              <span className="font-mono text-mono-sm text-on-surface-variant">
-                ANONYMOUS SESSION AUTH
-              </span>
+              <div className="flex items-center gap-gutter-md font-label text-label-sm">
+                <Link href="/terms" className="text-on-surface-variant hover:text-on-surface">
+                  Terms
+                </Link>
+                <Link href="/privacy" className="text-on-surface-variant hover:text-on-surface">
+                  Privacy
+                </Link>
+                <span className="font-mono text-mono-sm text-on-surface-variant">
+                  ANONYMOUS SESSION AUTH
+                </span>
+              </div>
             </div>
           </section>
         </main>

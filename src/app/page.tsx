@@ -25,7 +25,7 @@ const FEATURES = [
     badge: "FULL EDIT · SUGGESTION · VIEW ONLY",
   },
   {
-    kicker: "MODULE 01 · COMMUNAL LIQUIDITY GRID",
+    kicker: "MODULE 01 · GROUPSYNC CALENDAR",
     title: "Availability Aggregation & Best Time Engine",
     description:
       "Sync busy blocks from Google Calendar with event titles stripped by default, paint Open or Negotiable time windows, and surface the top 3 optimal equilibrium slots.",
@@ -253,6 +253,30 @@ export default function Home() {
           })}
         </section>
       </main>
+
+      <footer className="border-t border-outline-variant bg-surface-lowest px-gutter-xl py-gutter-lg">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-gutter-md">
+          <div className="flex items-center gap-gutter-sm font-mono text-mono-sm text-on-surface-variant">
+            <span>GROUPSYNC · MARKET TERMINAL</span>
+            <span>·</span>
+            <span>MIT LICENSE</span>
+          </div>
+          <nav aria-label="Legal" className="flex items-center gap-gutter-lg">
+            <Link
+              href="/terms"
+              className="font-label text-label-lg text-on-surface-variant hover:text-on-surface"
+            >
+              Terms of Service
+            </Link>
+            <Link
+              href="/privacy"
+              className="font-label text-label-lg text-on-surface-variant hover:text-on-surface"
+            >
+              Privacy Policy
+            </Link>
+          </nav>
+        </div>
+      </footer>
     </div>
   );
 }

@@ -3,6 +3,45 @@ import { isPrivateOrReservedHost, sanitizeHttpUrl } from "@/utils/urlSafety";
 
 const MAX_URL_LENGTH = 2048;
 const FETCH_TIMEOUT_MS = 8000;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 20;
+
+const ipRequestLog = new Map<string, number[]>();
+
+function getClientIp(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  return realIp || "unknown";
+}
+
+function checkRateLimit(ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const windowStart = now - RATE_LIMIT_WINDOW_MS;
+
+  if (ipRequestLog.size > 500) {
+    for (const [key, timestamps] of ipRequestLog.entries()) {
+      const active = timestamps.filter((ts) => ts > windowStart);
+      if (active.length === 0) ipRequestLog.delete(key);
+      else ipRequestLog.set(key, active);
+    }
+  }
+
+  const recent = (ipRequestLog.get(ip) || []).filter((ts) => ts > windowStart);
+  if (recent.length >= RATE_LIMIT_MAX_REQUESTS) {
+    const oldest = recent[0] ?? now;
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + RATE_LIMIT_WINDOW_MS - now) / 1000));
+    ipRequestLog.set(ip, recent);
+    return { allowed: false, retryAfterSec };
+  }
+
+  recent.push(now);
+  ipRequestLog.set(ip, recent);
+  return { allowed: true, retryAfterSec: 0 };
+}
 
 function truncateText(val: unknown, maxLen: number): string | undefined {
   if (typeof val !== "string") return undefined;
@@ -12,6 +51,14 @@ function truncateText(val: unknown, maxLen: number): string | undefined {
 }
 
 export async function GET(request: Request) {
+  const rate = checkRateLimit(getClientIp(request));
+  if (!rate.allowed) {
+    return NextResponse.json(
+      { error: "Too many link preview requests. Please wait a moment and try again." },
+      { status: 429, headers: { "Retry-After": String(rate.retryAfterSec) } }
+    );
+  }
+
   const { searchParams } = new URL(request.url);
   const rawUrl = searchParams.get("url")?.trim();
 
@@ -53,13 +100,16 @@ export async function GET(request: Request) {
       if (ytRes.ok) {
         const ytData = await ytRes.json();
         if (!ytData.error) {
-          return NextResponse.json({
-            title: truncateText(ytData.title, 300) || "YouTube Video",
-            description: "YouTube Video",
-            image_url: sanitizeHttpUrl(ytData.thumbnail_url),
-            provider_name: "YouTube",
-            url: normalizedUrl,
-          });
+          return NextResponse.json(
+            {
+              title: truncateText(ytData.title, 300) || "YouTube Video",
+              description: "YouTube Video",
+              image_url: sanitizeHttpUrl(ytData.thumbnail_url),
+              provider_name: "YouTube",
+              url: normalizedUrl,
+            },
+            { headers: { "Cache-Control": "public, max-age=300" } }
+          );
         }
       }
     }
@@ -77,13 +127,16 @@ export async function GET(request: Request) {
     const data = await response.json();
 
     if (data.status === "success" && data.data) {
-      return NextResponse.json({
-        title: truncateText(data.data.title, 300),
-        description: truncateText(data.data.description, 1000),
-        image_url: sanitizeHttpUrl(data.data.image?.url),
-        provider_name: truncateText(data.data.publisher, 100),
-        url: sanitizeHttpUrl(data.data.url) || normalizedUrl,
-      });
+      return NextResponse.json(
+        {
+          title: truncateText(data.data.title, 300),
+          description: truncateText(data.data.description, 1000),
+          image_url: sanitizeHttpUrl(data.data.image?.url),
+          provider_name: truncateText(data.data.publisher, 100),
+          url: sanitizeHttpUrl(data.data.url) || normalizedUrl,
+        },
+        { headers: { "Cache-Control": "public, max-age=300" } }
+      );
     }
 
     return NextResponse.json({ error: "Unable to unfurl the provided URL" }, { status: 502 });

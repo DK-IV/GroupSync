@@ -36,7 +36,7 @@ export function formatAppError(
   const lower = normalized.toLowerCase();
 
   const guestPrefixMatch = normalized.match(
-    /^(?:PIN_REQUIRED|INVALID_PIN|INVALID_PIN_FORMAT|NAME_RESERVED|NAME_TAKEN|INVALID_NAME|EVENT_NOT_FOUND|AUTH_REQUIRED|NOT_A_GUEST):\s*(.+)$/i
+    /^(?:PIN_REQUIRED|INVALID_PIN|INVALID_PIN_FORMAT|PIN_LOCKED|NAME_RESERVED|NAME_TAKEN|INVALID_NAME|EVENT_NOT_FOUND|AUTH_REQUIRED|NOT_A_GUEST):\s*(.+)$/i
   );
   if (guestPrefixMatch?.[1]) {
     return guestPrefixMatch[1].trim();

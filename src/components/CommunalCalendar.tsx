@@ -13,9 +13,15 @@ import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { CalendarContentSkeleton } from "@/components/TerminalSkeletons";
+import {
+  GoogleCalendarSideView,
+  type GoogleCalendarItem,
+  type GoogleCalendarMeta,
+} from "@/components/GoogleCalendarSideView";
 import type { BlockStatus, PermissionLevel } from "@/types/groupsync";
 import {
   Calendar,
+  Columns2,
   RefreshCw,
   X,
   Clock,
@@ -34,6 +40,18 @@ const SNAP_MINS = 15;
 const SNAP_PIXELS = SNAP_MINS * PIXELS_PER_MIN;
 
 const emptySubscribe = () => () => {};
+const GCAL_SPLIT_PREF_KEY = "groupsync_gcal_split_view";
+const GCAL_SELECTED_CALS_KEY = "groupsync_gcal_selected_calendars";
+
+type GoogleCalendarListApiItem = {
+  id: string;
+  summary?: string;
+  summaryOverride?: string;
+  primary?: boolean;
+  backgroundColor?: string;
+  hidden?: boolean;
+  deleted?: boolean;
+};
 
 const getNext7Days = () => {
   const days = [];
@@ -103,6 +121,8 @@ type BlockMap = Record<
 type GoogleCalendarEvent = {
   id: string;
   summary?: string;
+  location?: string;
+  status?: string;
   start?: { dateTime?: string; date?: string };
   end?: { dateTime?: string; date?: string };
 };
@@ -247,8 +267,22 @@ export default function CommunalCalendar({
   } | null>(null);
 
   const gridRef = useRef<HTMLDivElement>(null);
+  const gcalGridRef = useRef<HTMLDivElement>(null);
+  const syncingScrollSource = useRef<"communal" | "gcal" | null>(null);
+  const scrollResetTimerRef = useRef<number | null>(null);
   const ghostRef = useRef<HTMLDivElement | null>(null);
   const dragState = useRef({ isDragging: false, startY: 0, currentY: 0, date: "" });
+
+  // Side-by-Side Google Calendar View state
+  const [isGoogleLinked, setIsGoogleLinked] = useState(false);
+  const [showGoogleSplit, setShowGoogleSplit] = useState(false);
+  const [gcalCalendars, setGcalCalendars] = useState<GoogleCalendarMeta[]>([]);
+  const [gcalCalendarsLoaded, setGcalCalendarsLoaded] = useState(false);
+  const [selectedCalendarIds, setSelectedCalendarIds] = useState<string[]>([]);
+  const [gcalViewEvents, setGcalViewEvents] = useState<GoogleCalendarItem[]>([]);
+  const [gcalViewLoading, setGcalViewLoading] = useState(false);
+  const [gcalViewNeedsReconnect, setGcalViewNeedsReconnect] = useState(false);
+  const [gcalViewError, setGcalViewError] = useState<string | null>(null);
 
   // Agenda Sync State
   const [agendaDate, setAgendaDate] = useState<string | null>(null);
@@ -260,6 +294,399 @@ export default function CommunalCalendar({
       gridRef.current.scrollTop = 8 * PIXELS_PER_HOUR;
     }
   }, [loading]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const checkGoogleLink = async () => {
+      const [
+        {
+          data: { session },
+        },
+        {
+          data: { user },
+        },
+      ] = await Promise.all([supabase.auth.getSession(), supabase.auth.getUser()]);
+      if (cancelled) return;
+      const linked = Boolean(
+        user &&
+          !user.is_anonymous &&
+          (user.identities?.some((id) => id.provider === "google") ||
+            Boolean(session?.provider_token))
+      );
+      setIsGoogleLinked(linked);
+      if (linked && typeof window !== "undefined") {
+        if (window.localStorage.getItem(GCAL_SPLIT_PREF_KEY) === "true") {
+          setShowGoogleSplit(true);
+        }
+      }
+    };
+
+    void checkGoogleLink();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!session?.user || session.user.is_anonymous) {
+        setIsGoogleLinked(false);
+        setShowGoogleSplit(false);
+        return;
+      }
+      const linked = Boolean(
+        session.user.identities?.some((id) => id.provider === "google") ||
+          Boolean(session.provider_token)
+      );
+      setIsGoogleLinked(linked);
+    });
+
+    return () => {
+      cancelled = true;
+      subscription.unsubscribe();
+      if (scrollResetTimerRef.current !== null) {
+        window.clearTimeout(scrollResetTimerRef.current);
+      }
+    };
+  }, []);
+
+  const toggleGoogleSplitView = useCallback(() => {
+    setShowGoogleSplit((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(GCAL_SPLIT_PREF_KEY, next ? "true" : "false");
+      }
+      return next;
+    });
+  }, []);
+
+  const persistSelectedCalendars = useCallback((ids: string[]) => {
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(GCAL_SELECTED_CALS_KEY, JSON.stringify(ids));
+    }
+  }, []);
+
+  const handleToggleCalendar = useCallback(
+    (calendarId: string) => {
+      setSelectedCalendarIds((prev) => {
+        const next = prev.includes(calendarId)
+          ? prev.filter((id) => id !== calendarId)
+          : [...prev, calendarId];
+        persistSelectedCalendars(next);
+        return next;
+      });
+    },
+    [persistSelectedCalendars]
+  );
+
+  const handleSelectAllCalendars = useCallback(() => {
+    const allIds = gcalCalendars.map((c) => c.id);
+    setSelectedCalendarIds(allIds);
+    persistSelectedCalendars(allIds);
+  }, [gcalCalendars, persistSelectedCalendars]);
+
+  const handleSelectPrimaryOnly = useCallback(() => {
+    const primaryCal = gcalCalendars.find((c) => c.primary) || gcalCalendars[0];
+    const nextIds = primaryCal ? [primaryCal.id] : [];
+    setSelectedCalendarIds(nextIds);
+    persistSelectedCalendars(nextIds);
+  }, [gcalCalendars, persistSelectedCalendars]);
+
+  const fetchGoogleCalendarList = useCallback(async () => {
+    setGcalViewLoading(true);
+    setGcalViewError(null);
+    setGcalViewNeedsReconnect(false);
+
+    try {
+      const {
+        data: { session },
+        error: sessionErr,
+      } = await supabase.auth.getSession();
+      if (sessionErr) throw sessionErr;
+
+      const providerToken = session?.provider_token;
+      if (!providerToken) {
+        setGcalViewNeedsReconnect(true);
+        setGcalCalendars([]);
+        setGcalViewEvents([]);
+        return;
+      }
+
+      const res = await fetch(
+        "https://www.googleapis.com/calendar/v3/users/me/calendarList",
+        {
+          headers: { Authorization: `Bearer ${providerToken}` },
+        }
+      );
+
+      if (!res.ok) {
+        if (res.status === 401 || res.status === 403) {
+          setGcalViewNeedsReconnect(true);
+          setGcalCalendars([]);
+          setGcalViewEvents([]);
+          return;
+        }
+        let errorDetails = "";
+        try {
+          const errBody = await res.json();
+          errorDetails = errBody?.error?.message || JSON.stringify(errBody);
+        } catch {
+          errorDetails = await res.text();
+        }
+        throw new Error(`Google CalendarList returned HTTP ${res.status}: ${errorDetails}`);
+      }
+
+      const data = (await res.json()) as { items?: GoogleCalendarListApiItem[] };
+      const mapped: GoogleCalendarMeta[] = (data.items || [])
+        .filter((item) => !item.hidden && !item.deleted && Boolean(item.id))
+        .map((item) => ({
+          id: item.id,
+          summary: (item.summaryOverride || item.summary || item.id).trim(),
+          primary: Boolean(item.primary),
+          backgroundColor: item.backgroundColor,
+        }))
+        .sort((a, b) => {
+          if (a.primary && !b.primary) return -1;
+          if (!a.primary && b.primary) return 1;
+          return a.summary.localeCompare(b.summary);
+        });
+
+      const validIdSet = new Set(mapped.map((c) => c.id));
+      let initialSelected: string[] | null = null;
+      if (typeof window !== "undefined") {
+        const rawSaved = window.localStorage.getItem(GCAL_SELECTED_CALS_KEY);
+        if (rawSaved !== null) {
+          try {
+            const parsedIds: unknown = JSON.parse(rawSaved);
+            if (Array.isArray(parsedIds)) {
+              initialSelected = parsedIds.filter(
+                (id): id is string => typeof id === "string" && validIdSet.has(id)
+              );
+            }
+          } catch {
+            initialSelected = null;
+          }
+        }
+      }
+
+      if (initialSelected === null) {
+        const primaryCal = mapped.find((c) => c.primary) || mapped[0];
+        initialSelected = primaryCal ? [primaryCal.id] : [];
+      }
+
+      setGcalCalendars(mapped);
+      setSelectedCalendarIds(initialSelected);
+      setGcalCalendarsLoaded(true);
+    } catch (err: unknown) {
+      setGcalViewError(formatAppError(err, "Could not load your Google Calendar list."));
+    } finally {
+      setGcalViewLoading(false);
+    }
+  }, []);
+
+  const fetchGoogleSideViewEvents = useCallback(async () => {
+    if (!gcalCalendarsLoaded || days.length === 0) return;
+
+    if (selectedCalendarIds.length === 0) {
+      setGcalViewEvents([]);
+      setGcalViewError(null);
+      setGcalViewLoading(false);
+      return;
+    }
+
+    setGcalViewLoading(true);
+    setGcalViewError(null);
+    setGcalViewNeedsReconnect(false);
+
+    try {
+      const {
+        data: { session },
+        error: sessionErr,
+      } = await supabase.auth.getSession();
+      if (sessionErr) throw sessionErr;
+
+      const providerToken = session?.provider_token;
+      if (!providerToken) {
+        setGcalViewNeedsReconnect(true);
+        setGcalViewEvents([]);
+        return;
+      }
+
+      const fetchStart = new Date(days[0]);
+      fetchStart.setHours(0, 0, 0, 0);
+      const fetchEnd = new Date(days[days.length - 1]);
+      fetchEnd.setHours(23, 59, 59, 999);
+      const timeMin = encodeURIComponent(fetchStart.toISOString());
+      const timeMax = encodeURIComponent(fetchEnd.toISOString());
+
+      const calMetaMap = new Map(gcalCalendars.map((c) => [c.id, c]));
+
+      const responses = await Promise.all(
+        selectedCalendarIds.map(async (calId) => {
+          const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(
+            calId
+          )}/events?timeMin=${timeMin}&timeMax=${timeMax}&singleEvents=true&orderBy=startTime`;
+          const res = await fetch(url, {
+            headers: { Authorization: `Bearer ${providerToken}` },
+          });
+          return { calId, res };
+        })
+      );
+
+      if (responses.some((r) => r.res.status === 401)) {
+        setGcalViewNeedsReconnect(true);
+        setGcalViewEvents([]);
+        return;
+      }
+
+      const okResponses = responses.filter((r) => r.res.ok);
+      if (okResponses.length === 0 && responses.length > 0) {
+        const firstFailed = responses[0].res;
+        if (firstFailed.status === 403) {
+          setGcalViewNeedsReconnect(true);
+          setGcalViewEvents([]);
+          return;
+        }
+        let errorDetails = "";
+        try {
+          const errBody = await firstFailed.json();
+          errorDetails = errBody?.error?.message || JSON.stringify(errBody);
+        } catch {
+          errorDetails = await firstFailed.text();
+        }
+        throw new Error(
+          `Google Calendar returned HTTP ${firstFailed.status}: ${errorDetails}`
+        );
+      }
+
+      const parsed: GoogleCalendarItem[] = [];
+      for (const { calId, res } of okResponses) {
+        const calMeta = calMetaMap.get(calId);
+        const data = (await res.json()) as { items?: GoogleCalendarEvent[] };
+        for (const ev of data.items || []) {
+          if (ev.status === "cancelled" || !ev.start) continue;
+          const summary = ev.summary?.trim() || "(No title)";
+          if (ev.start.date && !ev.start.dateTime) {
+            const startDay = new Date(`${ev.start.date}T00:00:00`);
+            const endExclusive = ev.end?.date
+              ? new Date(`${ev.end.date}T00:00:00`)
+              : new Date(startDay.getTime() + 86400000);
+            const cursor = new Date(startDay);
+            let dayIdx = 0;
+            while (cursor < endExclusive) {
+              const blockStart = new Date(cursor);
+              blockStart.setHours(0, 0, 0, 0);
+              const blockEnd = new Date(cursor);
+              blockEnd.setHours(23, 59, 0, 0);
+              parsed.push({
+                id: `${calId}::${ev.id}-d${dayIdx}`,
+                summary,
+                location: ev.location,
+                startIso: blockStart.toISOString(),
+                endIso: blockEnd.toISOString(),
+                isAllDay: true,
+                allDayDateIso: formatObjToIsoDate(cursor),
+                calendarId: calId,
+                calendarName: calMeta?.summary,
+                calendarColor: calMeta?.backgroundColor,
+              });
+              cursor.setDate(cursor.getDate() + 1);
+              dayIdx++;
+            }
+          } else if (ev.start.dateTime) {
+            const startIso = new Date(ev.start.dateTime).toISOString();
+            const endIso = ev.end?.dateTime
+              ? new Date(ev.end.dateTime).toISOString()
+              : new Date(new Date(ev.start.dateTime).getTime() + 3600000).toISOString();
+            if (new Date(endIso).getTime() > new Date(startIso).getTime()) {
+              parsed.push({
+                id: `${calId}::${ev.id}`,
+                summary,
+                location: ev.location,
+                startIso,
+                endIso,
+                isAllDay: false,
+                calendarId: calId,
+                calendarName: calMeta?.summary,
+                calendarColor: calMeta?.backgroundColor,
+              });
+            }
+          }
+        }
+      }
+      setGcalViewEvents(parsed);
+    } catch (err: unknown) {
+      setGcalViewError(formatAppError(err, "Could not load your Google Calendar events."));
+    } finally {
+      setGcalViewLoading(false);
+    }
+  }, [days, gcalCalendars, gcalCalendarsLoaded, selectedCalendarIds]);
+
+  useEffect(() => {
+    if (!showGoogleSplit || !isGoogleLinked || gcalCalendarsLoaded) return;
+    void Promise.resolve().then(() => fetchGoogleCalendarList());
+  }, [showGoogleSplit, isGoogleLinked, gcalCalendarsLoaded, fetchGoogleCalendarList]);
+
+  useEffect(() => {
+    if (!showGoogleSplit || !isGoogleLinked || !gcalCalendarsLoaded) return;
+    void Promise.resolve().then(() => fetchGoogleSideViewEvents());
+  }, [showGoogleSplit, isGoogleLinked, gcalCalendarsLoaded, fetchGoogleSideViewEvents]);
+
+  const handleRefreshGoogleSideView = useCallback(async () => {
+    if (!gcalCalendarsLoaded || gcalViewNeedsReconnect) {
+      await fetchGoogleCalendarList();
+      return;
+    }
+    await fetchGoogleSideViewEvents();
+  }, [
+    gcalCalendarsLoaded,
+    gcalViewNeedsReconnect,
+    fetchGoogleCalendarList,
+    fetchGoogleSideViewEvents,
+  ]);
+
+  useEffect(() => {
+    if (showGoogleSplit && !gcalViewLoading && gcalGridRef.current && gridRef.current) {
+      gcalGridRef.current.scrollTop = gridRef.current.scrollTop;
+    }
+  }, [showGoogleSplit, gcalViewLoading]);
+
+  const handleCommunalScroll = useCallback(() => {
+    if (!showGoogleSplit) return;
+    if (syncingScrollSource.current === "gcal") return;
+    const source = gridRef.current;
+    const target = gcalGridRef.current;
+    if (!source || !target) return;
+
+    syncingScrollSource.current = "communal";
+    target.scrollTop = source.scrollTop;
+    target.scrollLeft = source.scrollLeft;
+
+    if (scrollResetTimerRef.current !== null) {
+      window.clearTimeout(scrollResetTimerRef.current);
+    }
+    scrollResetTimerRef.current = window.setTimeout(() => {
+      syncingScrollSource.current = null;
+      scrollResetTimerRef.current = null;
+    }, 40);
+  }, [showGoogleSplit]);
+
+  const handleGcalScroll = useCallback(() => {
+    if (!showGoogleSplit) return;
+    if (syncingScrollSource.current === "communal") return;
+    const source = gcalGridRef.current;
+    const target = gridRef.current;
+    if (!source || !target) return;
+
+    syncingScrollSource.current = "gcal";
+    target.scrollTop = source.scrollTop;
+    target.scrollLeft = source.scrollLeft;
+
+    if (scrollResetTimerRef.current !== null) {
+      window.clearTimeout(scrollResetTimerRef.current);
+    }
+    scrollResetTimerRef.current = window.setTimeout(() => {
+      syncingScrollSource.current = null;
+      scrollResetTimerRef.current = null;
+    }, 40);
+  }, [showGoogleSplit]);
 
   const fetchCalendarData = useCallback(async () => {
     try {
@@ -535,7 +962,7 @@ export default function CommunalCalendar({
 
     ghostRef.current.style.top = `${top}px`;
     ghostRef.current.style.height = `${height}px`;
-    ghostRef.current.innerHTML = `<span>${formatTimeRange(top, top + height)}</span>`;
+    ghostRef.current.textContent = formatTimeRange(top, top + height);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -552,7 +979,7 @@ export default function CommunalCalendar({
     }
 
     if (ghostRef.current) {
-      ghostRef.current.innerHTML = `<span>${formatTimeRange(top, top + height)}</span>`;
+      ghostRef.current.textContent = formatTimeRange(top, top + height);
     }
 
     initModalNew(dragState.current.date, top, top + height);
@@ -729,12 +1156,13 @@ export default function CommunalCalendar({
       } = await supabase.auth.getUser();
       const isLinked = user?.identities?.some((id) => id.provider === "google");
 
+      const redirectTarget = `${window.location.origin}${window.location.pathname}`;
       if (isLinked) {
         const { error } = await supabase.auth.signInWithOAuth({
           provider: "google",
           options: {
             scopes: "https://www.googleapis.com/auth/calendar.readonly",
-            redirectTo: window.location.href,
+            redirectTo: redirectTarget,
             queryParams: { prompt: "consent" },
           },
         });
@@ -744,7 +1172,7 @@ export default function CommunalCalendar({
           provider: "google",
           options: {
             scopes: "https://www.googleapis.com/auth/calendar.readonly",
-            redirectTo: window.location.href,
+            redirectTo: redirectTarget,
           },
         });
         if (error) throw error;
@@ -938,6 +1366,57 @@ export default function CommunalCalendar({
     } finally {
       setIsSyncingGoogle(false);
     }
+  };
+
+  const handleQuickMarkGoogleEvent = async (
+    item: GoogleCalendarItem,
+    status: BlockStatus,
+    includeTitle: boolean
+  ) => {
+    if (!canEdit) return;
+    const customNote = includeTitle ? item.summary : "";
+    const evStartMs = new Date(item.startIso).getTime();
+    const evEndMs = new Date(item.endIso).getTime();
+
+    const existingMatch = allBlocks.find(
+      (b) =>
+        b.is_local &&
+        new Date(b.start_time).getTime() === evStartMs &&
+        new Date(b.end_time).getTime() === evEndMs
+    );
+
+    const newBlocks: RawBlock[] = existingMatch
+      ? allBlocks.map((b) =>
+          b.id === existingMatch.id
+            ? { ...b, status_color: status, custom_note: customNote }
+            : b
+        )
+      : [
+          ...allBlocks,
+          {
+            id: `local-gcal-${Date.now()}`,
+            participant_id: participantId,
+            is_local: true,
+            user_name: localUserName,
+            status_color: status,
+            custom_note: customNote,
+            start_time: item.startIso,
+            end_time: item.endIso,
+          },
+        ];
+
+    setAllBlocks(newBlocks);
+    await handleSaveDatabaseSync(newBlocks);
+    const statusLabel =
+      status === "red" ? "Busy" : status === "orange" ? "Negotiable" : "Open";
+    toast({
+      variant: "success",
+      code: "SLOT MARKED",
+      title: `Marked ${statusLabel}`,
+      description: includeTitle
+        ? `Added "${item.summary}" to the communal grid.`
+        : "Added color block to the communal grid (title kept private).",
+    });
   };
 
   // --- Grid Column Renderer ---
@@ -1161,6 +1640,19 @@ export default function CommunalCalendar({
     );
   };
 
+  const localOnlyBlocks = useMemo(
+    () =>
+      allBlocks
+        .filter((b) => b.is_local)
+        .map((b) => ({
+          id: b.id,
+          start_time: b.start_time,
+          end_time: b.end_time,
+          status_color: b.status_color,
+        })),
+    [allBlocks]
+  );
+
   if (loading) {
     return <CalendarContentSkeleton />;
   }
@@ -1179,420 +1671,504 @@ export default function CommunalCalendar({
       : "";
 
   const topDayIso = optimalWindows[0]?.dateIso;
+  const isSplitActive = showGoogleSplit && isGoogleLinked;
 
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
-      {/* Left Primary Column: Control Bar + Communal Liquidity Grid (8 cols) */}
-      <section className="lg:col-span-8 flex flex-col gap-gutter-md">
-        {/* Control Bar */}
-        <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
-          <div className="flex items-center gap-gutter-sm">
-            <span className="font-label text-label-sm text-on-surface-variant">MODE:</span>
-            {isHost && onPermissionModeChange ? (
-              <div
-                role="tablist"
-                aria-label="Permission modes"
-                className="inline-flex items-center p-gutter-xs rounded bg-surface-container border border-outline-variant gap-gutter-xs"
-              >
-                {(
-                  [
-                    ["full_edit", "Full Edit"],
-                    ["suggestion", "Suggestion"],
-                    ["view_only", "View-Only"],
-                  ] as [PermissionLevel, string][]
-                ).map(([perm, label]) => {
-                  const selected = roomPermission === perm;
-                  return (
-                    <button
-                      key={perm}
-                      type="button"
-                      role="tab"
-                      aria-selected={selected}
-                      onClick={() => onPermissionModeChange(perm)}
-                      className={`btn-press px-gutter-md py-gutter-xs rounded-sm font-label text-label-sm ${
-                        selected
-                          ? "bg-surface-lowest text-on-surface border border-outline-variant"
-                          : "text-on-surface-variant hover:text-on-surface"
-                      }`}
-                    >
-                      {label}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <span className="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface uppercase">
-                {canEdit ? "CONTRIBUTOR" : "VIEW-ONLY"}
-              </span>
-            )}
+  const controlBarNode = (
+    <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
+      <div className="flex items-center gap-gutter-sm">
+        <span className="font-label text-label-sm text-on-surface-variant">MODE:</span>
+        {isHost && onPermissionModeChange ? (
+          <div
+            role="tablist"
+            aria-label="Permission modes"
+            className="inline-flex items-center p-gutter-xs rounded bg-surface-container border border-outline-variant gap-gutter-xs"
+          >
+            {(
+              [
+                ["full_edit", "Full Edit"],
+                ["suggestion", "Suggestion"],
+                ["view_only", "View-Only"],
+              ] as [PermissionLevel, string][]
+            ).map(([perm, label]) => {
+              const selected = roomPermission === perm;
+              return (
+                <button
+                  key={perm}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  onClick={() => onPermissionModeChange(perm)}
+                  className={`btn-press px-gutter-md py-gutter-xs rounded-sm font-label text-label-sm ${
+                    selected
+                      ? "bg-surface-lowest text-on-surface border border-outline-variant"
+                      : "text-on-surface-variant hover:text-on-surface"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
           </div>
+        ) : (
+          <span className="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface uppercase">
+            {canEdit ? "CONTRIBUTOR" : "VIEW-ONLY"}
+          </span>
+        )}
+      </div>
 
-          {canEdit ? (
-            <div className="flex flex-wrap items-center gap-gutter-sm">
-              <span className="font-label text-label-sm text-on-surface-variant">BRUSH:</span>
-              <div className="inline-flex items-center gap-gutter-xs">
-                {(
-                  [
-                    [
-                      "green",
-                      "Open",
-                      "bg-status-open",
-                      "bg-status-open-container text-on-status-open-container border-status-open",
-                    ],
-                    [
-                      "orange",
-                      "Negotiable",
-                      "bg-status-negotiable",
-                      "bg-status-negotiable-container text-on-status-negotiable-container border-status-negotiable",
-                    ],
-                    [
-                      "red",
-                      "Busy",
-                      "bg-status-busy",
-                      "bg-status-busy-container text-on-status-busy-container border-status-busy",
-                    ],
-                  ] as [BlockStatus, string, string, string][]
-                ).map(([status, label, dotCls, activeCls]) => {
-                  const active = activeBrush === status;
-                  return (
-                    <button
-                      key={status}
-                      type="button"
-                      onClick={() => setActiveBrush(status)}
-                      className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm border font-label text-label-sm ${
-                        active
-                          ? activeCls
-                          : "bg-surface-container text-on-surface-variant border-transparent hover:border-outline-variant"
-                      }`}
-                    >
-                      <span className={`w-2 h-2 rounded-full ${dotCls}`} />
-                      <span>{label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <div className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-negotiable-container text-on-status-negotiable-container font-mono text-mono-sm">
-              <Lock size={12} aria-hidden="true" />
-              <span>VIEW-ONLY MODE</span>
-            </div>
+      {canEdit ? (
+        <div className="flex flex-wrap items-center gap-gutter-sm">
+          <span className="font-label text-label-sm text-on-surface-variant">BRUSH:</span>
+          <div className="inline-flex items-center gap-gutter-xs">
+            {(
+              [
+                [
+                  "green",
+                  "Open",
+                  "bg-status-open",
+                  "bg-status-open-container text-on-status-open-container border-status-open",
+                ],
+                [
+                  "orange",
+                  "Negotiable",
+                  "bg-status-negotiable",
+                  "bg-status-negotiable-container text-on-status-negotiable-container border-status-negotiable",
+                ],
+                [
+                  "red",
+                  "Busy",
+                  "bg-status-busy",
+                  "bg-status-busy-container text-on-status-busy-container border-status-busy",
+                ],
+              ] as [BlockStatus, string, string, string][]
+            ).map(([status, label, dotCls, activeCls]) => {
+              const active = activeBrush === status;
+              return (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => setActiveBrush(status)}
+                  className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm border font-label text-label-sm ${
+                    active
+                      ? activeCls
+                      : "bg-surface-container text-on-surface-variant border-transparent hover:border-outline-variant"
+                  }`}
+                >
+                  <span className={`w-2 h-2 rounded-full ${dotCls}`} />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <div className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-negotiable-container text-on-status-negotiable-container font-mono text-mono-sm">
+          <Lock size={12} aria-hidden="true" />
+          <span>VIEW-ONLY MODE</span>
+        </div>
+      )}
+
+      {(canEdit || isGoogleLinked) && (
+        <div className="flex flex-wrap items-center gap-gutter-xs">
+          {canEdit && (
+            <button
+              type="button"
+              onClick={() =>
+                initModalNew(
+                  defaultModalDate,
+                  defaultStartHour * 60,
+                  (defaultStartHour + 1) * 60
+                )
+              }
+              className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
+            >
+              <Plus size={14} aria-hidden="true" />
+              <span>Add Block</span>
+            </button>
+          )}
+
+          {isGoogleLinked && (
+            <button
+              type="button"
+              aria-pressed={showGoogleSplit}
+              onClick={toggleGoogleSplitView}
+              className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border font-label text-label-lg ${
+                showGoogleSplit
+                  ? "bg-secondary-container text-on-secondary-container border-primary"
+                  : "bg-surface-lowest text-on-surface border-outline-variant hover:bg-surface-low"
+              }`}
+              title="Toggle side-by-side Google Calendar reference"
+            >
+              <Columns2 size={14} aria-hidden="true" />
+              <span>Google View</span>
+            </button>
           )}
 
           {canEdit && (
-            <div className="flex items-center gap-gutter-xs">
-              <button
-                type="button"
-                onClick={() =>
-                  initModalNew(
-                    defaultModalDate,
-                    defaultStartHour * 60,
-                    (defaultStartHour + 1) * 60
-                  )
-                }
-                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
-              >
-                <Plus size={14} aria-hidden="true" />
-                <span>Add Block</span>
-              </button>
-
-              <button
-                type="button"
-                disabled={isSyncingGoogle}
-                onClick={handleSyncGoogleCalendarClick}
-                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
-              >
-                {isSyncingGoogle ? (
-                  <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
-                ) : (
-                  <Calendar size={14} aria-hidden="true" />
-                )}
-                <span>{isSyncingGoogle ? "Syncing..." : "Sync Google"}</span>
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Empty Availability Guidance Banner */}
-        {allBlocks.length === 0 && !dismissedEmptyHint && (
-          <div className="animate-terminal-enter bg-surface-lowest border border-outline-variant rounded-md px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md">
-            <div className="flex items-center gap-gutter-sm">
-              <div className="w-8 h-8 rounded bg-secondary-container text-on-secondary-container flex items-center justify-center shrink-0">
-                <Info size={16} aria-hidden="true" />
-              </div>
-              <div>
-                <span className="font-title text-title-sm text-on-surface block">
-                  No availability painted yet
-                </span>
-                <span className="font-body text-body-sm text-on-surface-variant">
-                  {canEdit
-                    ? "Drag vertically on any day column to mark Open, Negotiable, or Busy windows—or click Sync Google."
-                    : "Participants have not added availability blocks to this grid yet."}
-                </span>
-              </div>
-            </div>
             <button
               type="button"
-              onClick={() => setDismissedEmptyHint(true)}
-              aria-label="Dismiss hint"
-              className="w-7 h-7 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low shrink-0"
+              disabled={isSyncingGoogle}
+              onClick={handleSyncGoogleCalendarClick}
+              className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
             >
-              <X size={13} />
-            </button>
-          </div>
-        )}
-
-        {/* Communal Calendar Grid Card */}
-        <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-hidden">
-          <div className="px-gutter-lg py-gutter-md border-b border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-low">
-            <div className="flex items-center gap-gutter-sm">
-              <h2 className="font-headline text-headline-md text-on-surface">
-                Communal Liquidity Grid
-              </h2>
-              <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase">
-                {dateSpanLabel}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-gutter-sm">
-              {isSaving ? (
-                <span className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-surface-variant">
-                  <RefreshCw size={12} className="animate-spin" />
-                  SAVING...
-                </span>
+              {isSyncingGoogle ? (
+                <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
               ) : (
-                <span className="hidden sm:inline font-body text-body-sm text-on-surface-variant">
-                  {canEdit ? "Drag slots to paint or click a block to edit" : "Read-only schedule"}
-                </span>
+                <Calendar size={14} aria-hidden="true" />
               )}
+              <span>{isSyncingGoogle ? "Syncing..." : "Sync Google"}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
 
-              <div className="flex items-center gap-gutter-xs">
-                <button
-                  type="button"
-                  disabled={currentWeekOffset === 0}
-                  onClick={() => setCurrentWeekOffset((prev) => Math.max(0, prev - 1))}
-                  aria-label="Previous week"
-                  className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <ChevronLeft size={15} />
-                </button>
-                <button
-                  type="button"
-                  disabled={!hasNextWeek}
-                  onClick={() => setCurrentWeekOffset((prev) => prev + 1)}
-                  aria-label="Next week"
-                  className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <ChevronRight size={15} />
-                </button>
-              </div>
-            </div>
+  const emptyHintNode =
+    allBlocks.length === 0 && !dismissedEmptyHint ? (
+      <div className="animate-terminal-enter bg-surface-lowest border border-outline-variant rounded-md px-gutter-lg py-gutter-md flex items-center justify-between gap-gutter-md">
+        <div className="flex items-center gap-gutter-sm">
+          <div className="w-8 h-8 rounded bg-secondary-container text-on-secondary-container flex items-center justify-center shrink-0">
+            <Info size={16} aria-hidden="true" />
           </div>
-
-          {/* Scrollable Matrix Container */}
-          <div className="h-[540px] overflow-y-auto overflow-x-auto relative" ref={gridRef}>
-            <div className="flex sticky top-0 z-10 bg-surface-low border-b border-outline-variant min-w-[680px]">
-              <div className="w-[64px] min-w-[64px] p-gutter-sm border-r border-outline-variant sticky left-0 bg-surface-low z-20 flex items-center justify-center">
-                <span className="font-mono text-mono-sm text-on-surface-variant">
-                  {utcOffsetLabel}
-                </span>
-              </div>
-
-              <div className="flex flex-1">
-                {days.map((d) => {
-                  const dIso = formatObjToIsoDate(d);
-                  const isToday = d.toDateString() === new Date().toDateString();
-                  const isTopDay = topDayIso === dIso && allBlocks.length > 0;
-                  return (
-                    <div
-                      key={dIso}
-                      className={`flex-1 p-gutter-sm border-r border-outline-variant last:border-r-0 text-center ${
-                        isTopDay ? "bg-status-open-container" : ""
-                      }`}
-                    >
-                      <div
-                        className={`font-label text-label-sm uppercase ${
-                          isTopDay
-                            ? "text-on-status-open-container"
-                            : "text-on-surface-variant"
-                        }`}
-                      >
-                        {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}
-                        {isTopDay ? " · TOP" : isToday ? " · NOW" : ""}
-                      </div>
-                      <div
-                        className={`font-mono text-mono-md tabular-nums ${
-                          isTopDay ? "text-on-status-open-container" : "text-on-surface"
-                        }`}
-                      >
-                        {String(d.getDate()).padStart(2, "0")}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex min-w-[680px]">
-              <div className="w-[64px] min-w-[64px] border-r border-outline-variant sticky left-0 bg-surface-lowest z-10">
-                {hours.map((h) => (
-                  <div
-                    key={h}
-                    className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-outline-variant"
-                  >
-                    {`${String(h).padStart(2, "0")}:00`}
-                  </div>
-                ))}
-              </div>
-
-              <div className="flex flex-1 relative">
-                {days.map((d) => renderDayColumn(formatObjToIsoDate(d)))}
-              </div>
-            </div>
+          <div>
+            <span className="font-title text-title-sm text-on-surface block">
+              No availability painted yet
+            </span>
+            <span className="font-body text-body-sm text-on-surface-variant">
+              {canEdit
+                ? "Drag vertically on any day column to mark Open, Negotiable, or Busy windows—or click Sync Google."
+                : "Participants have not added availability blocks to this grid yet."}
+            </span>
           </div>
         </div>
-      </section>
+        <button
+          type="button"
+          onClick={() => setDismissedEmptyHint(true)}
+          aria-label="Dismiss hint"
+          className="w-7 h-7 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low shrink-0"
+        >
+          <X size={13} />
+        </button>
+      </div>
+    ) : null;
 
-      {/* Right Intelligence Rail */}
-      <aside className="lg:col-span-4 flex flex-col gap-gutter-lg">
-        {/* Best Time Calculator */}
-        <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
-          <div className="flex items-center justify-between gap-gutter-sm">
-            <div>
-              <span className="font-label text-label-sm text-on-surface-variant">
-                BEST TIME CALCULATOR
-              </span>
-              <h2 className="font-headline text-headline-md text-on-surface">
-                Optimal Equilibrium
-              </h2>
-            </div>
-            <span className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm tabular-nums">
-              TOP 3
+  const gridMinWidthCls = isSplitActive ? "min-w-[520px]" : "min-w-[680px]";
+
+  const communalGridNode = (
+    <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-hidden">
+      <div className="px-gutter-lg py-gutter-md border-b border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-low">
+        <div className="flex items-center gap-gutter-sm">
+          <h2 className="font-headline text-headline-md text-on-surface">
+            GroupSync Calendar
+          </h2>
+          {isSplitActive && (
+            <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm shrink-0">
+              SHARED
+            </span>
+          )}
+          <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase">
+            {dateSpanLabel}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-gutter-sm">
+          {isSaving ? (
+            <span className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-surface-variant">
+              <RefreshCw size={12} className="animate-spin" />
+              SAVING...
+            </span>
+          ) : (
+            <span className="hidden sm:inline font-body text-body-sm text-on-surface-variant">
+              {canEdit ? "Drag slots to paint or click a block to edit" : "Read-only schedule"}
+            </span>
+          )}
+
+          <div className="flex items-center gap-gutter-xs">
+            <button
+              type="button"
+              disabled={currentWeekOffset === 0}
+              onClick={() => setCurrentWeekOffset((prev) => Math.max(0, prev - 1))}
+              aria-label="Previous week"
+              className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <ChevronLeft size={15} />
+            </button>
+            <button
+              type="button"
+              disabled={!hasNextWeek}
+              onClick={() => setCurrentWeekOffset((prev) => prev + 1)}
+              aria-label="Next week"
+              className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <ChevronRight size={15} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Scrollable Matrix Container */}
+      <div
+        className="h-[540px] overflow-y-auto overflow-x-auto relative"
+        ref={gridRef}
+        onScroll={handleCommunalScroll}
+      >
+        <div
+          className={`flex sticky top-0 z-10 bg-surface-low border-b border-outline-variant ${gridMinWidthCls}`}
+        >
+          <div className="w-[64px] min-w-[64px] p-gutter-sm border-r border-outline-variant sticky left-0 bg-surface-low z-20 flex items-center justify-center">
+            <span className="font-mono text-mono-sm text-on-surface-variant">
+              {utcOffsetLabel}
             </span>
           </div>
 
-          <div className="flex flex-col gap-gutter-sm">
-            {optimalWindows.map((win, idx) => (
-              <button
-                key={`${win.dateIso}-${win.hour}`}
-                type="button"
-                onClick={() => {
-                  if (gridRef.current) {
-                    gridRef.current.scrollTo({
-                      top: Math.max(0, (win.hour - 1) * PIXELS_PER_HOUR),
-                      behavior: "smooth",
-                    });
-                  }
-                }}
-                className={`btn-press text-left rounded-md p-gutter-md flex flex-col gap-gutter-xs border ${
-                  idx === 0
-                    ? "bg-surface-low border-status-open"
-                    : "bg-surface-lowest border-outline-variant hover:bg-surface-low"
-                }`}
-              >
-                <div className="flex items-center justify-between gap-gutter-sm">
-                  <span className="font-title text-title-sm text-on-surface">
-                    #{idx + 1} · {win.dayLabel} · {formatHour12(win.hour)}
-                  </span>
-                  <span
-                    className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums ${
-                      idx === 0
-                        ? "bg-status-open text-on-status-open"
-                        : win.matchPct >= 75
-                        ? "bg-status-open-container text-on-status-open-container"
-                        : "bg-status-negotiable-container text-on-status-negotiable-container"
+          <div className="flex flex-1">
+            {days.map((d) => {
+              const dIso = formatObjToIsoDate(d);
+              const isToday = d.toDateString() === new Date().toDateString();
+              const isTopDay = topDayIso === dIso && allBlocks.length > 0;
+              return (
+                <div
+                  key={dIso}
+                  className={`flex-1 p-gutter-sm border-r border-outline-variant last:border-r-0 text-center ${
+                    isTopDay ? "bg-status-open-container" : ""
+                  }`}
+                >
+                  <div
+                    className={`font-label text-label-sm uppercase ${
+                      isTopDay ? "text-on-status-open-container" : "text-on-surface-variant"
                     }`}
                   >
-                    {win.matchPct}% MATCH
-                  </span>
+                    {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}
+                    {isTopDay ? " · TOP" : isToday ? " · NOW" : ""}
+                  </div>
+                  <div
+                    className={`font-mono text-mono-md tabular-nums ${
+                      isTopDay ? "text-on-status-open-container" : "text-on-surface"
+                    }`}
+                  >
+                    {String(d.getDate()).padStart(2, "0")}
+                  </div>
                 </div>
-                <p className="font-body text-body-sm text-on-surface-variant">
-                  {win.openCount}/{Math.max(1, roster.length)} Open
-                  {win.negCount > 0 ? ` · ${win.negCount} Negotiable` : ""}
-                  {win.busyCount > 0 ? ` · ${win.busyCount} Busy` : ""}
-                </p>
-              </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className={`flex ${gridMinWidthCls}`}>
+          <div className="w-[64px] min-w-[64px] border-r border-outline-variant sticky left-0 bg-surface-lowest z-10">
+            {hours.map((h) => (
+              <div
+                key={h}
+                className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-outline-variant"
+              >
+                {`${String(h).padStart(2, "0")}:00`}
+              </div>
             ))}
           </div>
-        </section>
 
-        {/* Participant Roster */}
-        <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
-          <div className="flex items-center justify-between gap-gutter-sm">
-            <div>
-              <span className="font-label text-label-sm text-on-surface-variant">
-                PARTICIPANT ROSTER
-              </span>
-              <h2 className="font-headline text-headline-md text-on-surface">
-                {roster.length} {roster.length === 1 ? "Contributor" : "Contributors"}
-              </h2>
-            </div>
-            <span
-              role="status"
-              className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-status-open-container bg-status-open-container px-gutter-sm py-gutter-xs rounded-sm"
-            >
-              <span className="w-2 h-2 rounded-full bg-status-open" />
-              LIVE
-            </span>
+          <div className="flex flex-1 relative">
+            {days.map((d) => renderDayColumn(formatObjToIsoDate(d)))}
           </div>
+        </div>
+      </div>
+    </div>
+  );
 
-          {roster.length === 0 ? (
-            <div className="rounded border border-dashed border-outline-variant p-gutter-md text-center font-body text-body-sm text-on-surface-variant">
-              Share your invite link to add participants to the roster.
+  const bestTimeSectionNode = (
+    <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+      <div className="flex items-center justify-between gap-gutter-sm">
+        <div>
+          <span className="font-label text-label-sm text-on-surface-variant">
+            BEST TIME CALCULATOR
+          </span>
+          <h2 className="font-headline text-headline-md text-on-surface">
+            Optimal Equilibrium
+          </h2>
+        </div>
+        <span className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm tabular-nums">
+          TOP 3
+        </span>
+      </div>
+
+      <div className="flex flex-col gap-gutter-sm">
+        {optimalWindows.map((win, idx) => (
+          <button
+            key={`${win.dateIso}-${win.hour}`}
+            type="button"
+            onClick={() => {
+              if (gridRef.current) {
+                gridRef.current.scrollTo({
+                  top: Math.max(0, (win.hour - 1) * PIXELS_PER_HOUR),
+                  behavior: "smooth",
+                });
+              }
+            }}
+            className={`btn-press text-left rounded-md p-gutter-md flex flex-col gap-gutter-xs border ${
+              idx === 0
+                ? "bg-surface-low border-status-open"
+                : "bg-surface-lowest border-outline-variant hover:bg-surface-low"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-gutter-sm">
+              <span className="font-title text-title-sm text-on-surface">
+                #{idx + 1} · {win.dayLabel} · {formatHour12(win.hour)}
+              </span>
+              <span
+                className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums ${
+                  idx === 0
+                    ? "bg-status-open text-on-status-open"
+                    : win.matchPct >= 75
+                    ? "bg-status-open-container text-on-status-open-container"
+                    : "bg-status-negotiable-container text-on-status-negotiable-container"
+                }`}
+              >
+                {win.matchPct}% MATCH
+              </span>
             </div>
-          ) : (
-            <ul className="divide-y divide-outline-variant">
-              {roster.map((member) => {
-                const isRoomHost = Boolean(hostId && member.user_id === hostId);
-                const hasBlocks = participantsWithBlocks.has(member.id);
-                const isMe = member.id === participantId;
+            <p className="font-body text-body-sm text-on-surface-variant">
+              {win.openCount}/{Math.max(1, roster.length)} Open
+              {win.negCount > 0 ? ` · ${win.negCount} Negotiable` : ""}
+              {win.busyCount > 0 ? ` · ${win.busyCount} Busy` : ""}
+            </p>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
 
-                return (
-                  <li
-                    key={member.id}
-                    className="py-gutter-sm flex items-center justify-between gap-gutter-sm"
+  const rosterSectionNode = (
+    <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
+      <div className="flex items-center justify-between gap-gutter-sm">
+        <div>
+          <span className="font-label text-label-sm text-on-surface-variant">
+            PARTICIPANT ROSTER
+          </span>
+          <h2 className="font-headline text-headline-md text-on-surface">
+            {roster.length} {roster.length === 1 ? "Contributor" : "Contributors"}
+          </h2>
+        </div>
+        <span
+          role="status"
+          className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-status-open-container bg-status-open-container px-gutter-sm py-gutter-xs rounded-sm"
+        >
+          <span className="w-2 h-2 rounded-full bg-status-open" />
+          LIVE
+        </span>
+      </div>
+
+      {roster.length === 0 ? (
+        <div className="rounded border border-dashed border-outline-variant p-gutter-md text-center font-body text-body-sm text-on-surface-variant">
+          Share your invite link to add participants to the roster.
+        </div>
+      ) : (
+        <ul className="divide-y divide-outline-variant">
+          {roster.map((member) => {
+            const isRoomHost = Boolean(hostId && member.user_id === hostId);
+            const hasBlocks = participantsWithBlocks.has(member.id);
+            const isMe = member.id === participantId;
+
+            return (
+              <li
+                key={member.id}
+                className="py-gutter-sm flex items-center justify-between gap-gutter-sm"
+              >
+                <div className="flex items-center gap-gutter-sm min-w-0">
+                  <div
+                    className={`w-7 h-7 rounded-full flex items-center justify-center font-mono text-mono-sm shrink-0 ${
+                      isRoomHost
+                        ? "bg-primary text-on-primary"
+                        : member.is_guest
+                        ? "bg-status-negotiable-container text-on-status-negotiable-container"
+                        : "bg-secondary-container text-on-secondary-container"
+                    }`}
                   >
-                    <div className="flex items-center gap-gutter-sm min-w-0">
-                      <div
-                        className={`w-7 h-7 rounded-full flex items-center justify-center font-mono text-mono-sm shrink-0 ${
-                          isRoomHost
-                            ? "bg-primary text-on-primary"
-                            : member.is_guest
-                            ? "bg-status-negotiable-container text-on-status-negotiable-container"
-                            : "bg-secondary-container text-on-secondary-container"
-                        }`}
-                      >
-                        {getInitials(member.display_name)}
-                      </div>
-                      <div className="min-w-0">
-                        <div className="font-title text-title-sm text-on-surface truncate">
-                          {member.display_name}
-                          {isRoomHost ? " (Host)" : isMe ? " (You)" : ""}
-                        </div>
-                        <div className="font-body text-body-sm text-on-surface-variant">
-                          {hasBlocks ? "Availability submitted" : "Awaiting blocks"}
-                        </div>
-                      </div>
+                    {getInitials(member.display_name)}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-title text-title-sm text-on-surface truncate">
+                      {member.display_name}
+                      {isRoomHost ? " (Host)" : isMe ? " (You)" : ""}
                     </div>
+                    <div className="font-body text-body-sm text-on-surface-variant">
+                      {hasBlocks ? "Availability submitted" : "Awaiting blocks"}
+                    </div>
+                  </div>
+                </div>
 
-                    <span
-                      className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm shrink-0 ${
-                        hasBlocks
-                          ? "text-on-status-open-container bg-status-open-container"
-                          : member.is_guest
-                          ? "text-on-status-negotiable-container bg-status-negotiable-container"
-                          : "text-on-surface-variant bg-surface-container"
-                      }`}
-                    >
-                      {hasBlocks ? "READY" : member.is_guest ? "GUEST" : "PENDING"}
-                    </span>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-      </aside>
+                <span
+                  className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm shrink-0 ${
+                    hasBlocks
+                      ? "text-on-status-open-container bg-status-open-container"
+                      : member.is_guest
+                      ? "text-on-status-negotiable-container bg-status-negotiable-container"
+                      : "text-on-surface-variant bg-surface-container"
+                  }`}
+                >
+                  {hasBlocks ? "READY" : member.is_guest ? "GUEST" : "PENDING"}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
+  );
+
+  return (
+    <div>
+      {isSplitActive ? (
+        <div className="flex flex-col gap-gutter-lg">
+          {controlBarNode}
+          {emptyHintNode}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-gutter-lg items-start">
+            {communalGridNode}
+            <GoogleCalendarSideView
+              days={days}
+              utcOffsetLabel={utcOffsetLabel}
+              dateSpanLabel={dateSpanLabel}
+              hours={hours}
+              calendars={gcalCalendars}
+              selectedCalendarIds={selectedCalendarIds}
+              onToggleCalendar={handleToggleCalendar}
+              onSelectAllCalendars={handleSelectAllCalendars}
+              onSelectPrimaryOnly={handleSelectPrimaryOnly}
+              events={gcalViewEvents}
+              loading={gcalViewLoading}
+              needsReconnect={gcalViewNeedsReconnect}
+              errorMessage={gcalViewError}
+              canEdit={canEdit}
+              localBlocks={localOnlyBlocks}
+              scrollRef={gcalGridRef}
+              onScroll={handleGcalScroll}
+              onRefresh={handleRefreshGoogleSideView}
+              onReconnect={triggerGoogleOAuth}
+              reconnectLoading={gcalLinkLoading}
+              onClose={toggleGoogleSplitView}
+              onQuickMark={handleQuickMarkGoogleEvent}
+            />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-lg items-start">
+            {bestTimeSectionNode}
+            {rosterSectionNode}
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
+          {/* Left Primary Column: Control Bar + Communal Liquidity Grid (8 cols) */}
+          <section className="lg:col-span-8 flex flex-col gap-gutter-md">
+            {controlBarNode}
+            {emptyHintNode}
+            {communalGridNode}
+          </section>
+
+          {/* Right Intelligence Rail */}
+          <aside className="lg:col-span-4 flex flex-col gap-gutter-lg">
+            {bestTimeSectionNode}
+            {rosterSectionNode}
+          </aside>
+        </div>
+      )}
 
       {/* Block Editor Modal */}
       {isModalOpen && canEdit && (

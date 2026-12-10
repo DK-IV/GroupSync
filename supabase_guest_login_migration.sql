@@ -13,8 +13,15 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 CREATE TABLE IF NOT EXISTS public.guest_passcodes (
   participant_id UUID PRIMARY KEY REFERENCES public.participants(id) ON DELETE CASCADE,
   pin_hash TEXT NOT NULL,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  locked_until TIMESTAMPTZ,
   updated_at TIMESTAMPTZ DEFAULT now() NOT NULL
 );
+
+ALTER TABLE public.guest_passcodes
+  ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE public.guest_passcodes
+  ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ;
 
 ALTER TABLE public.guest_passcodes ENABLE ROW LEVEL SECURITY;
 
@@ -133,7 +140,9 @@ AS $$
   ORDER BY p.joined_at ASC, p.id ASC;
 $$;
 
--- 4. Join or resume guest session by display name (+ optional 4-digit PIN)
+-- 4. Join or resume guest session by display name (+ optional 4-digit PIN & brute-force lockout)
+DROP FUNCTION IF EXISTS public.join_or_resume_guest(UUID, TEXT, TEXT);
+
 CREATE OR REPLACE FUNCTION public.join_or_resume_guest(
   p_event_id UUID,
   p_guest_name TEXT,
@@ -146,7 +155,9 @@ RETURNS TABLE (
   guest_name TEXT,
   permission_level TEXT,
   has_pin BOOLEAN,
-  resumed BOOLEAN
+  resumed BOOLEAN,
+  error_code TEXT,
+  error_message TEXT
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -161,6 +172,9 @@ DECLARE
   v_existing RECORD;
   v_existing_email TEXT;
   v_pin_hash TEXT;
+  v_failed_attempts INTEGER := 0;
+  v_locked_until TIMESTAMPTZ;
+  v_next_attempts INTEGER := 0;
   v_result RECORD;
   v_resumed BOOLEAN := FALSE;
   v_has_pin BOOLEAN := FALSE;
@@ -217,23 +231,75 @@ BEGIN
       END IF;
     END IF;
 
-    SELECT gp.pin_hash INTO v_pin_hash
+    SELECT gp.pin_hash, gp.failed_attempts, gp.locked_until
+    INTO v_pin_hash, v_failed_attempts, v_locked_until
     FROM public.guest_passcodes gp
     WHERE gp.participant_id = v_existing.id;
 
     IF v_pin_hash IS NOT NULL THEN
+      IF v_locked_until IS NOT NULL AND v_locked_until > now() THEN
+        RETURN QUERY SELECT
+          NULL::UUID, NULL::UUID, NULL::UUID, NULL::TEXT, NULL::TEXT,
+          TRUE, FALSE,
+          'PIN_LOCKED'::TEXT,
+          'Too many incorrect passcode attempts. Wait 15 minutes before trying again.'::TEXT;
+        RETURN;
+      END IF;
+
       IF v_pin = '' THEN
-        RAISE EXCEPTION 'PIN_REQUIRED: This guest name is protected by a 4-digit passcode.';
+        RETURN QUERY SELECT
+          NULL::UUID, NULL::UUID, NULL::UUID, NULL::TEXT, NULL::TEXT,
+          TRUE, FALSE,
+          'PIN_REQUIRED'::TEXT,
+          'This guest name is protected by a 4-digit passcode.'::TEXT;
+        RETURN;
       END IF;
+
       IF v_pin_hash <> crypt(v_pin, v_pin_hash) THEN
-        RAISE EXCEPTION 'INVALID_PIN: Incorrect 4-digit passcode. Please try again.';
+        v_next_attempts := COALESCE(v_failed_attempts, 0) + 1;
+        IF v_next_attempts >= 5 THEN
+          UPDATE public.guest_passcodes gp
+          SET failed_attempts = v_next_attempts,
+              locked_until = now() + interval '15 minutes',
+              updated_at = now()
+          WHERE gp.participant_id = v_existing.id;
+
+          RETURN QUERY SELECT
+            NULL::UUID, NULL::UUID, NULL::UUID, NULL::TEXT, NULL::TEXT,
+            TRUE, FALSE,
+            'PIN_LOCKED'::TEXT,
+            'Too many incorrect passcode attempts. Locked for 15 minutes.'::TEXT;
+          RETURN;
+        ELSE
+          UPDATE public.guest_passcodes gp
+          SET failed_attempts = v_next_attempts,
+              locked_until = NULL,
+              updated_at = now()
+          WHERE gp.participant_id = v_existing.id;
+
+          RETURN QUERY SELECT
+            NULL::UUID, NULL::UUID, NULL::UUID, NULL::TEXT, NULL::TEXT,
+            TRUE, FALSE,
+            'INVALID_PIN'::TEXT,
+            format('Incorrect 4-digit passcode (%s attempt%s remaining before temporary lockout).', 5 - v_next_attempts, CASE WHEN 5 - v_next_attempts = 1 THEN '' ELSE 's' END)::TEXT;
+          RETURN;
+        END IF;
       END IF;
+
+      UPDATE public.guest_passcodes gp
+      SET failed_attempts = 0,
+          locked_until = NULL,
+          updated_at = now()
+      WHERE gp.participant_id = v_existing.id;
+
       v_has_pin := TRUE;
     ELSIF v_pin <> '' THEN
-      INSERT INTO public.guest_passcodes (participant_id, pin_hash)
-      VALUES (v_existing.id, crypt(v_pin, gen_salt('bf')))
+      INSERT INTO public.guest_passcodes (participant_id, pin_hash, failed_attempts, locked_until)
+      VALUES (v_existing.id, crypt(v_pin, gen_salt('bf')), 0, NULL)
       ON CONFLICT (participant_id) DO UPDATE
         SET pin_hash = EXCLUDED.pin_hash,
+            failed_attempts = 0,
+            locked_until = NULL,
             updated_at = now();
       v_has_pin := TRUE;
     END IF;
@@ -268,8 +334,8 @@ BEGIN
     INTO v_result;
 
     IF v_pin <> '' THEN
-      INSERT INTO public.guest_passcodes (participant_id, pin_hash)
-      VALUES (v_result.id, crypt(v_pin, gen_salt('bf')));
+      INSERT INTO public.guest_passcodes (participant_id, pin_hash, failed_attempts, locked_until)
+      VALUES (v_result.id, crypt(v_pin, gen_salt('bf')), 0, NULL);
       v_has_pin := TRUE;
     END IF;
 
@@ -283,7 +349,9 @@ BEGIN
     v_result.guest_name,
     v_result.permission_level,
     v_has_pin,
-    v_resumed;
+    v_resumed,
+    NULL::TEXT,
+    NULL::TEXT;
 END;
 $$;
 
@@ -357,10 +425,12 @@ BEGIN
     IF v_pin !~ '^[0-9]{4}$' THEN
       RAISE EXCEPTION 'INVALID_PIN_FORMAT: Passcode must be exactly 4 digits.';
     END IF;
-    INSERT INTO public.guest_passcodes (participant_id, pin_hash)
-    VALUES (v_part_id, crypt(v_pin, gen_salt('bf')))
+    INSERT INTO public.guest_passcodes (participant_id, pin_hash, failed_attempts, locked_until)
+    VALUES (v_part_id, crypt(v_pin, gen_salt('bf')), 0, NULL)
     ON CONFLICT (participant_id) DO UPDATE
       SET pin_hash = EXCLUDED.pin_hash,
+          failed_attempts = 0,
+          locked_until = NULL,
           updated_at = now();
     v_has_pin := TRUE;
   ELSE

@@ -326,6 +326,18 @@ function LoginContent() {
             </span>
           </button>
 
+          <p className="font-body text-body-sm text-on-surface-variant text-center">
+            By continuing, you agree to our{" "}
+            <Link href="/terms" className="text-primary hover:underline">
+              Terms of Service
+            </Link>{" "}
+            and{" "}
+            <Link href="/privacy" className="text-primary hover:underline">
+              Privacy Policy
+            </Link>
+            .
+          </p>
+
           <div className="pt-gutter-sm border-t border-outline-variant flex items-center justify-between">
             <span className="font-mono text-mono-sm text-on-surface-variant">
               CALENDAR.READONLY SCOPE
