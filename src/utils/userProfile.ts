@@ -8,11 +8,24 @@ import { supabase } from "@/utils/supabase";
 export async function ensureUserProfile(authUser: User): Promise<void> {
   const { data: existingUser } = await supabase
     .from("users")
-    .select("id")
+    .select("id, email")
     .eq("id", authUser.id)
     .maybeSingle();
 
-  if (existingUser) return;
+  if (existingUser) {
+    if (
+      !authUser.is_anonymous &&
+      authUser.email &&
+      existingUser.email?.startsWith("anon_") &&
+      existingUser.email?.endsWith("@groupsync.local")
+    ) {
+      await supabase
+        .from("users")
+        .update({ email: authUser.email })
+        .eq("id", authUser.id);
+    }
+    return;
+  }
 
   const safeEmail = authUser.email || `anon_${authUser.id}@groupsync.local`;
   const defaultName =

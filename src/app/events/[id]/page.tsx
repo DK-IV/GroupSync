@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "@/utils/supabase";
@@ -9,7 +9,13 @@ import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
 import { EventRoomSkeleton } from "@/components/TerminalSkeletons";
 import { BackButton } from "@/components/BackButton";
-import type { EventRecord, ParticipantRecord, PermissionLevel } from "@/types/groupsync";
+import { GuestIdentityMenu } from "@/components/GuestIdentityMenu";
+import type {
+  EventRecord,
+  GuestDirectoryEntry,
+  ParticipantRecord,
+  PermissionLevel,
+} from "@/types/groupsync";
 import BrainstormModule from "@/components/BrainstormModule";
 import CommunalCalendar from "@/components/CommunalCalendar";
 import AgendaModule from "@/components/AgendaModule";
@@ -22,7 +28,8 @@ import {
   Edit2,
   Check,
   Link2,
-  UserPlus,
+  UserCheck,
+  KeyRound,
   ShieldCheck,
   ArrowRight,
   ArrowLeft,
@@ -62,8 +69,20 @@ export default function EventPlanningRoom() {
   // Guest flow state
   const [showGuestPrompt, setShowGuestPrompt] = useState(false);
   const [guestNameInput, setGuestNameInput] = useState("");
+  const [guestPinInput, setGuestPinInput] = useState("");
+  const [guestDirectory, setGuestDirectory] = useState<GuestDirectoryEntry[]>([]);
   const [guestError, setGuestError] = useState<string | null>(null);
   const [guestLoading, setGuestLoading] = useState(false);
+  const guestPinInputRef = useRef<HTMLInputElement>(null);
+
+  const refreshGuestDirectory = useCallback(async () => {
+    const { data, error } = await supabase.rpc("get_event_guest_directory", {
+      p_event_id: eventId,
+    });
+    if (!error && Array.isArray(data)) {
+      setGuestDirectory(data as GuestDirectoryEntry[]);
+    }
+  }, [eventId]);
 
   // Tab State
   const [activeTab, setActiveTab] = useState<"calendar" | "brainstorm" | "agenda">("calendar");
@@ -119,11 +138,16 @@ export default function EventPlanningRoom() {
       setEventDetails(typedEv);
       setEditedTitle(typedEv.title);
 
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
+      const [{ data: dirData, error: dirError }, { data: { session } }] = await Promise.all([
+        supabase.rpc("get_event_guest_directory", { p_event_id: eventId }),
+        supabase.auth.getSession(),
+      ]);
 
       if (isCancelled) return;
+
+      const directoryList: GuestDirectoryEntry[] =
+        !dirError && Array.isArray(dirData) ? (dirData as GuestDirectoryEntry[]) : [];
+      setGuestDirectory(directoryList);
 
       if (!session) {
         setShowGuestPrompt(true);
@@ -131,8 +155,6 @@ export default function EventPlanningRoom() {
       }
 
       setUser(session.user);
-      await ensureUserProfile(session.user);
-      if (isCancelled) return;
 
       const { data: part, error: partLoadErr } = await supabase
         .from("participants")
@@ -155,7 +177,32 @@ export default function EventPlanningRoom() {
 
       let currentPart = part as ParticipantRecord | null;
 
-      if (!currentPart) {
+      if (currentPart) {
+        await ensureUserProfile(session.user);
+        if (isCancelled) return;
+
+        if (currentPart.guest_name) {
+          const matchedEntry = directoryList.find(
+            (g) => g.guest_name.trim().toLowerCase() === currentPart?.guest_name?.trim().toLowerCase()
+          );
+          if (matchedEntry) {
+            currentPart = { ...currentPart, has_pin: matchedEntry.has_pin };
+          }
+        }
+      } else if (session.user.is_anonymous) {
+        const storedName =
+          typeof session.user.user_metadata?.full_name === "string"
+            ? session.user.user_metadata.full_name.trim()
+            : "";
+        if (storedName) {
+          setGuestNameInput((prev) => prev || storedName);
+        }
+        setShowGuestPrompt(true);
+        return;
+      } else {
+        await ensureUserProfile(session.user);
+        if (isCancelled) return;
+
         const isEventHost = typedEv.host_id === session.user.id;
         const roomPerm: PermissionLevel = typedEv.default_permission || "full_edit";
 
@@ -243,80 +290,268 @@ export default function EventPlanningRoom() {
     };
   }, [eventId, participant?.id]);
 
-  const handleGuestJoin = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const joinAsGuest = async (nameToUse: string, pinToUse: string) => {
     setGuestError(null);
-    const trimmedName = guestNameInput.trim();
+    const trimmedName = nameToUse.trim();
     if (!trimmedName) {
       setGuestError("Please enter a display name so your group recognizes you.");
+      return;
+    }
+    if (trimmedName.length > 60) {
+      setGuestError("Display name must be 60 characters or fewer.");
+      return;
+    }
+
+    const cleanPin = pinToUse.trim();
+    if (cleanPin !== "" && !/^\d{4}$/.test(cleanPin)) {
+      setGuestError("Passcode must be exactly 4 digits (or leave it blank).");
+      guestPinInputRef.current?.focus();
       return;
     }
 
     setGuestLoading(true);
     try {
-      const { data: authData, error: authError } = await supabase.auth.signInAnonymously();
+      let activeUser: User | null = null;
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
 
-      if (authError || !authData.user) {
-        const msg = formatAppError(authError, "Could not start guest session.");
-        setGuestError(msg);
+      if (session?.user) {
+        activeUser = session.user;
+      } else {
+        const { data: authData, error: authError } = await supabase.auth.signInAnonymously();
+        if (authError || !authData.user) {
+          const msg = formatAppError(authError, "Could not start guest session.");
+          setGuestError(msg);
+          toast({
+            variant: "error",
+            code: "GUEST_AUTH_ERROR",
+            title: "Guest sign-in failed",
+            description: msg,
+          });
+          return;
+        }
+        activeUser = authData.user;
+      }
+
+      const { data: rpcRows, error: rpcErr } = await supabase.rpc("join_or_resume_guest", {
+        p_event_id: eventId,
+        p_guest_name: trimmedName,
+        p_pin: cleanPin || null,
+      });
+
+      if (!rpcErr && Array.isArray(rpcRows) && rpcRows[0]) {
+        const joined = rpcRows[0] as ParticipantRecord & {
+          has_pin?: boolean;
+          resumed?: boolean;
+        };
+
+        await supabase.auth.updateUser({
+          data: { full_name: joined.guest_name || trimmedName },
+        });
+
+        setUser(activeUser);
+        setParticipant({
+          id: joined.id,
+          event_id: joined.event_id,
+          user_id: joined.user_id,
+          guest_name: joined.guest_name,
+          permission_level: joined.permission_level,
+          has_pin: Boolean(joined.has_pin),
+        });
+        setShowGuestPrompt(false);
+        setGuestPinInput("");
+        void refreshGuestDirectory();
+
         toast({
-          variant: "error",
-          code: "GUEST_AUTH_ERROR",
-          title: "Guest sign-in failed",
-          description: msg,
+          variant: "success",
+          title: joined.resumed
+            ? `Welcome back, ${joined.guest_name}!`
+            : "Joined session",
+          description: joined.resumed
+            ? "Your previous availability, ideas, and votes are ready to update."
+            : `Welcome, ${joined.guest_name}! Paint your availability on the grid.`,
         });
         return;
       }
 
-      const newUserId = authData.user.id;
+      const isMissingRpc =
+        rpcErr?.code === "PGRST202" ||
+        (rpcErr?.message || "").toLowerCase().includes("join_or_resume_guest");
 
-      await supabase.auth.updateUser({
-        data: { full_name: trimmedName },
-      });
-
-      await supabase.from("users").upsert({
-        id: newUserId,
-        email: `anon_${newUserId}@groupsync.local`,
-        display_name: trimmedName,
-      });
-
-      const roomPerm: PermissionLevel = eventDetails?.default_permission || "full_edit";
-
-      const { data: newGuestPart, error: partError } = await supabase
-        .from("participants")
-        .insert([
-          {
-            event_id: eventId,
-            user_id: newUserId,
-            guest_name: trimmedName,
-            permission_level: roomPerm,
-          },
-        ])
-        .select()
-        .maybeSingle();
-
-      if (newGuestPart) {
-        setUser(authData.user);
-        setParticipant(newGuestPart as ParticipantRecord);
-        setShowGuestPrompt(false);
-        toast({
-          variant: "success",
-          title: "Joined session",
-          description: `Welcome, ${trimmedName}! Paint your availability on the grid.`,
+      if (isMissingRpc) {
+        await supabase.auth.updateUser({
+          data: { full_name: trimmedName },
         });
-      } else {
-        const msg = formatAppError(partError, "Could not join planning session.");
-        setGuestError(msg);
-        toast({
-          variant: "error",
-          code: "JOIN_FAILED",
-          title: "Unable to join room",
-          description: msg,
+
+        await supabase.from("users").upsert({
+          id: activeUser.id,
+          email: `anon_${activeUser.id}@groupsync.local`,
+          display_name: trimmedName,
         });
+
+        const roomPerm: PermissionLevel = eventDetails?.default_permission || "full_edit";
+
+        const { data: existingPart } = await supabase
+          .from("participants")
+          .select("*")
+          .eq("event_id", eventId)
+          .eq("user_id", activeUser.id)
+          .maybeSingle();
+
+        let fallbackPart = existingPart as ParticipantRecord | null;
+        let partError: unknown = null;
+
+        if (!fallbackPart) {
+          const insertRes = await supabase
+            .from("participants")
+            .insert([
+              {
+                event_id: eventId,
+                user_id: activeUser.id,
+                guest_name: trimmedName,
+                permission_level: roomPerm,
+              },
+            ])
+            .select()
+            .maybeSingle();
+          fallbackPart = insertRes.data as ParticipantRecord | null;
+          partError = insertRes.error;
+        }
+
+        if (fallbackPart) {
+          setUser(activeUser);
+          setParticipant(fallbackPart);
+          setShowGuestPrompt(false);
+          setGuestPinInput("");
+          toast({
+            variant: "success",
+            title: "Joined session",
+            description: `Welcome, ${trimmedName}! Paint your availability on the grid.`,
+          });
+        } else {
+          const msg = formatAppError(partError, "Could not join planning session.");
+          setGuestError(msg);
+          toast({
+            variant: "error",
+            code: "JOIN_FAILED",
+            title: "Unable to join room",
+            description: msg,
+          });
+        }
+        return;
       }
+
+      const rawMsg = rpcErr?.message || "";
+      const msg = formatAppError(rpcErr, "Could not join planning session.");
+      setGuestError(msg);
+      if (
+        rawMsg.includes("PIN_REQUIRED") ||
+        rawMsg.includes("INVALID_PIN") ||
+        rawMsg.includes("INVALID_PIN_FORMAT")
+      ) {
+        guestPinInputRef.current?.focus();
+      }
+      toast({
+        variant: "error",
+        code: rawMsg.includes("PIN") ? "PASSCODE_CHECK" : "JOIN_FAILED",
+        title: rawMsg.includes("PIN") ? "Passcode required" : "Unable to join room",
+        description: msg,
+      });
     } finally {
       setGuestLoading(false);
     }
+  };
+
+  const handleGuestJoin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await joinAsGuest(guestNameInput, guestPinInput);
+  };
+
+  const handleUpdateGuestProfile = async (
+    newName: string,
+    newPin: string | null,
+    clearPin: boolean
+  ) => {
+    const trimmed = newName.trim();
+    const { data, error } = await supabase.rpc("update_guest_profile", {
+      p_event_id: eventId,
+      p_new_name: trimmed,
+      p_new_pin: newPin,
+      p_clear_pin: clearPin,
+    });
+
+    const isMissingRpc =
+      error?.code === "PGRST202" ||
+      (error?.message || "").toLowerCase().includes("update_guest_profile");
+
+    if (isMissingRpc) {
+      if (newPin || clearPin) {
+        throw new Error(
+          "Run supabase_guest_login_migration.sql in Supabase SQL Editor to enable 4-digit guest passcodes."
+        );
+      }
+      if (!user || !participant) return;
+      const { error: uErr } = await supabase
+        .from("users")
+        .update({ display_name: trimmed })
+        .eq("id", user.id);
+      if (uErr) throw uErr;
+
+      await supabase.auth.updateUser({ data: { full_name: trimmed } });
+      setParticipant((prev) => (prev ? { ...prev, guest_name: trimmed } : prev));
+      toast({
+        variant: "success",
+        title: "Name updated",
+        description: `You are now appearing as "${trimmed}".`,
+      });
+      return;
+    }
+
+    if (error) {
+      throw error;
+    }
+
+    const updated = Array.isArray(data) ? data[0] : null;
+    const finalName = (updated?.guest_name as string | undefined) || trimmed;
+    const finalHasPin = Boolean(updated?.has_pin);
+
+    await supabase.auth.updateUser({ data: { full_name: finalName } });
+    setParticipant((prev) =>
+      prev ? { ...prev, guest_name: finalName, has_pin: finalHasPin } : prev
+    );
+    void refreshGuestDirectory();
+    toast({
+      variant: "success",
+      title: "Guest profile saved",
+      description: finalHasPin
+        ? `Appearing as "${finalName}" (passcode enabled).`
+        : `Appearing as "${finalName}".`,
+    });
+  };
+
+  const handleSwitchGuest = async () => {
+    const { error } = await supabase.rpc("detach_guest_session", {
+      p_event_id: eventId,
+    });
+
+    const isMissingRpc =
+      error?.code === "PGRST202" ||
+      (error?.message || "").toLowerCase().includes("detach_guest_session");
+
+    if (isMissingRpc) {
+      await supabase.auth.signOut();
+      setUser(null);
+    } else if (error) {
+      throw error;
+    }
+
+    setParticipant(null);
+    setGuestNameInput("");
+    setGuestPinInput("");
+    setGuestError(null);
+    void refreshGuestDirectory();
+    setShowGuestPrompt(true);
   };
 
   const handleTitleUpdate = async () => {
@@ -362,7 +597,7 @@ export default function EventPlanningRoom() {
       .from("participants")
       .update({ permission_level: newPerm })
       .eq("event_id", eventId)
-      .neq("user_id", user.id);
+      .or(`user_id.is.null,user_id.neq.${user.id}`);
 
     if (partErr) {
       setEventDetails({ ...eventDetails, default_permission: prevPerm });
@@ -514,12 +749,16 @@ export default function EventPlanningRoom() {
     );
   }
 
-  // --- 2. Guest Link Entry (when unauthenticated) ---
+  // --- 2. Guest Link Entry (when unauthenticated or resuming as a guest) ---
   if (eventDetails && !participant && showGuestPrompt) {
     const loginRedirect = `/login?next=${encodeURIComponent(`/events/${eventId}`)}`;
     const roomPerm = (eventDetails.default_permission || "full_edit")
       .replace("_", " ")
       .toUpperCase();
+    const trimmedNameLower = guestNameInput.trim().toLowerCase();
+    const matchedReturningGuest = trimmedNameLower
+      ? guestDirectory.find((g) => g.guest_name.trim().toLowerCase() === trimmedNameLower)
+      : undefined;
 
     return (
       <div className="min-h-screen flex flex-col bg-surface text-on-surface">
@@ -612,12 +851,63 @@ export default function EventPlanningRoom() {
           <section className="lg:col-span-7 bg-surface-lowest border border-outline-variant rounded-md p-gutter-xl flex flex-col gap-gutter-lg">
             <div className="flex flex-col gap-gutter-xs">
               <span className="font-label text-label-sm text-on-surface-variant">
-                GUEST ENTRY · NO SIGN-UP REQUIRED
+                GUEST ENTRY · NAME AS YOUR LOGIN
               </span>
               <h2 className="font-headline text-headline-lg text-on-surface">
-                Join the Planning Session
+                Join or Resume Planning Session
               </h2>
             </div>
+
+            {guestDirectory.length > 0 && (
+              <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex flex-col gap-gutter-xs">
+                <div className="flex items-center justify-between gap-gutter-sm">
+                  <span className="font-label text-label-sm text-on-surface-variant">
+                    RETURNING GUEST? TAP YOUR NAME TO RESUME
+                  </span>
+                  <span className="font-mono text-mono-sm text-on-surface-variant">
+                    {guestDirectory.length} IN ROOM
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-gutter-xs pt-gutter-xs">
+                  {guestDirectory.map((entry) => {
+                    const isSelected =
+                      entry.guest_name.trim().toLowerCase() === trimmedNameLower;
+                    return (
+                      <button
+                        key={entry.guest_name}
+                        type="button"
+                        disabled={guestLoading}
+                        onClick={() => {
+                          setGuestNameInput(entry.guest_name);
+                          setGuestPinInput("");
+                          setGuestError(null);
+                          if (entry.has_pin) {
+                            setTimeout(() => guestPinInputRef.current?.focus(), 30);
+                          } else {
+                            void joinAsGuest(entry.guest_name, "");
+                          }
+                        }}
+                        className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border font-label text-label-sm transition-colors ${
+                          isSelected
+                            ? "border-primary bg-primary-container text-on-primary-container"
+                            : "border-outline-variant bg-surface-lowest text-on-surface hover:bg-surface-container"
+                        }`}
+                      >
+                        <UserCheck size={13} aria-hidden="true" />
+                        <span>{entry.guest_name}</span>
+                        {entry.has_pin && (
+                          <Lock
+                            size={11}
+                            className="text-on-surface-variant"
+                            aria-label="Passcode protected"
+                          />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {guestError && (
               <div
@@ -631,18 +921,81 @@ export default function EventPlanningRoom() {
 
             <form onSubmit={handleGuestJoin} className="flex flex-col gap-gutter-md">
               <div className="flex flex-col gap-gutter-xs">
-                <label htmlFor="guest-name" className="font-label text-label-lg text-on-surface">
-                  Display Name
-                </label>
+                <div className="flex items-center justify-between gap-gutter-sm">
+                  <label htmlFor="guest-name" className="font-label text-label-lg text-on-surface">
+                    Display Name
+                  </label>
+                  {matchedReturningGuest && (
+                    <span
+                      className={`inline-flex items-center gap-gutter-xs px-gutter-sm py-0.5 rounded-sm font-mono text-mono-sm ${
+                        matchedReturningGuest.has_pin
+                          ? "bg-status-negotiable-container text-on-status-negotiable-container"
+                          : "bg-status-open-container text-on-status-open-container"
+                      }`}
+                    >
+                      {matchedReturningGuest.has_pin ? (
+                        <>
+                          <Lock size={10} aria-hidden="true" />
+                          PASSCODE REQUIRED
+                        </>
+                      ) : (
+                        "INSTANT RESUME READY"
+                      )}
+                    </span>
+                  )}
+                </div>
                 <input
                   id="guest-name"
                   type="text"
                   required
-                  placeholder="How should the group see you? (e.g. Alex Rivera)"
+                  maxLength={60}
+                  placeholder="Enter your name to join or log back in (e.g. Alex Rivera)"
                   value={guestNameInput}
-                  onChange={(e) => setGuestNameInput(e.target.value)}
+                  onChange={(e) => {
+                    setGuestNameInput(e.target.value);
+                    if (guestError) setGuestError(null);
+                  }}
                   className="w-full rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-sm font-body text-body-md text-on-surface"
                 />
+              </div>
+
+              <div className="flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor="guest-pin"
+                  className="font-label text-label-lg text-on-surface flex items-center gap-gutter-xs"
+                >
+                  <KeyRound size={14} className="text-on-surface-variant" aria-hidden="true" />
+                  <span>
+                    {matchedReturningGuest?.has_pin
+                      ? "4-Digit Passcode (Required)"
+                      : "4-Digit Passcode (Optional)"}
+                  </span>
+                </label>
+                <input
+                  ref={guestPinInputRef}
+                  id="guest-pin"
+                  type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={4}
+                  required={Boolean(matchedReturningGuest?.has_pin)}
+                  placeholder={
+                    matchedReturningGuest?.has_pin
+                      ? "Enter your 4-digit passcode"
+                      : "Optional 4 digits (e.g. 1234)"
+                  }
+                  value={guestPinInput}
+                  onChange={(e) => {
+                    setGuestPinInput(e.target.value.replace(/\D/g, "").slice(0, 4));
+                    if (guestError) setGuestError(null);
+                  }}
+                  className="w-full rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-sm font-mono text-mono-md text-on-surface tracking-widest"
+                />
+                <span className="font-body text-body-sm text-on-surface-variant">
+                  {matchedReturningGuest?.has_pin
+                    ? "Enter the 4-digit PIN set for this guest name to load your availability."
+                    : "Leave blank for instant name-only return, or add 4 digits to lock your name."}
+                </span>
               </div>
 
               <button
@@ -650,7 +1003,15 @@ export default function EventPlanningRoom() {
                 disabled={guestLoading}
                 className="btn-press w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-md rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
               >
-                <span>{guestLoading ? "Entering Workspace..." : "Enter Communal Workspace"}</span>
+                <span>
+                  {guestLoading
+                    ? "Entering Workspace..."
+                    : matchedReturningGuest?.has_pin
+                    ? "Unlock & Resume Session"
+                    : matchedReturningGuest
+                    ? `Resume as ${matchedReturningGuest.guest_name}`
+                    : "Enter Communal Workspace"}
+                </span>
                 <ArrowRight size={16} aria-hidden="true" />
               </button>
 
@@ -853,21 +1214,26 @@ export default function EventPlanningRoom() {
           {/* Right: Global Session Actions */}
           <div className="order-2 lg:order-3 flex items-center gap-gutter-sm">
             {user && user.is_anonymous && (
-              <button
-                type="button"
-                onClick={() => router.push(claimRedirect)}
-                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-low"
-              >
-                <UserPlus size={15} aria-hidden="true" />
-                <span className="hidden sm:inline">Claim Account</span>
-              </button>
+              <GuestIdentityMenu
+                guestName={
+                  participant.guest_name ||
+                  (typeof user.user_metadata?.full_name === "string"
+                    ? user.user_metadata.full_name
+                    : "Guest")
+                }
+                hasPin={Boolean(participant.has_pin)}
+                onUpdateProfile={handleUpdateGuestProfile}
+                onSwitchGuest={handleSwitchGuest}
+                onUpgradeAccount={() => router.push(claimRedirect)}
+              />
             )}
 
             <button
               type="button"
               onClick={async () => {
+                const inviteUrl = `${window.location.origin}/events/${eventId}`;
                 try {
-                  await navigator.clipboard.writeText(window.location.href);
+                  await navigator.clipboard.writeText(inviteUrl);
                   setCopied(true);
                   toast({
                     variant: "success",
@@ -881,7 +1247,7 @@ export default function EventPlanningRoom() {
                     variant: "warning",
                     code: "CLIPBOARD",
                     title: "Copy link manually",
-                    description: window.location.href,
+                    description: inviteUrl,
                     durationMs: 8000,
                   });
                 }
@@ -911,6 +1277,7 @@ export default function EventPlanningRoom() {
             <CommunalCalendar
               eventId={eventId}
               participantId={participant.id}
+              participantName={participant.guest_name ?? undefined}
               startDate={eventDetails.start_date ?? undefined}
               endDate={eventDetails.end_date ?? undefined}
               canEdit={canContribute}

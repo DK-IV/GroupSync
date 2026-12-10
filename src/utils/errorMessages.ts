@@ -35,6 +35,21 @@ export function formatAppError(
   const normalized = message.trim();
   const lower = normalized.toLowerCase();
 
+  const guestPrefixMatch = normalized.match(
+    /^(?:PIN_REQUIRED|INVALID_PIN|INVALID_PIN_FORMAT|NAME_RESERVED|NAME_TAKEN|INVALID_NAME|EVENT_NOT_FOUND|AUTH_REQUIRED|NOT_A_GUEST):\s*(.+)$/i
+  );
+  if (guestPrefixMatch?.[1]) {
+    return guestPrefixMatch[1].trim();
+  }
+
+  if (lower.includes("anonymous sign-ins are disabled")) {
+    return "Guest access isn't enabled in Supabase yet. Turn on Anonymous Sign-Ins in Supabase Dashboard → Authentication → Providers.";
+  }
+
+  if (lower.includes("rate limit") || lower.includes("over_request_rate_limit")) {
+    return "Too many guest sign-in attempts. Wait a moment and try again.";
+  }
+
   if (
     code === "42501" ||
     lower.includes("row-level security") ||

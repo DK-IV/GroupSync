@@ -159,6 +159,10 @@ export default function DashboardPage() {
       } = await supabase.auth.getSession();
 
       if (session) {
+        if (session.user.is_anonymous) {
+          router.push("/login");
+          return;
+        }
         setUser(session.user);
         setLoadingSession(false);
         await ensureUserProfile(session.user);
@@ -173,8 +177,15 @@ export default function DashboardPage() {
     const {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, session) => {
-      setUser(session?.user ?? null);
-      if (!session) router.push("/");
+      if (!session) {
+        setUser(null);
+        router.push("/");
+      } else if (session.user.is_anonymous) {
+        setUser(null);
+        router.push("/login");
+      } else {
+        setUser(session.user);
+      }
     });
 
     return () => subscription.unsubscribe();

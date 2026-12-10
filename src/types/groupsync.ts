@@ -25,6 +25,13 @@ export type ParticipantRecord = {
   user_id: string | null;
   guest_name?: string | null;
   permission_level?: PermissionLevel;
+  has_pin?: boolean;
+};
+
+export type GuestDirectoryEntry = {
+  guest_name: string;
+  has_pin: boolean;
+  joined_at?: string;
 };
 
 export type BrainstormIdea = {

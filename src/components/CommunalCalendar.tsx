@@ -110,6 +110,7 @@ type GoogleCalendarEvent = {
 export default function CommunalCalendar({
   eventId,
   participantId,
+  participantName,
   startDate,
   endDate,
   canEdit = true,
@@ -120,6 +121,7 @@ export default function CommunalCalendar({
 }: {
   eventId: string;
   participantId: string;
+  participantName?: string;
   startDate?: string;
   endDate?: string;
   canEdit?: boolean;
@@ -290,7 +292,7 @@ export default function CommunalCalendar({
             id: r.id,
             user_id: r.user_id,
             display_name: name,
-            is_guest: Boolean(r.guest_name && !uName),
+            is_guest: Boolean(r.guest_name),
           };
         });
         setRoster(mappedRoster);
@@ -369,7 +371,7 @@ export default function CommunalCalendar({
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [eventId, fetchCalendarData]);
+  }, [eventId, fetchCalendarData, participantName]);
 
   // --- Best Time Calculator ---
   const optimalWindows = useMemo(() => {
