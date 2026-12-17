@@ -17,10 +17,10 @@ const FEATURES = [
     title: "Centralised Session Dashboard",
     description:
       "Launch planning rooms from a crisp multi-session ledger. Configure guest permission modes, copy invite links in one click, and track active participation across devices.",
-    image: "/showcase/dashboard-v2.png",
+    image: "/showcase/dashboard-v3.png",
     alt: "GroupSync Host Dashboard",
     width: 1024,
-    height: 470,
+    height: 584,
     icon: Users,
     badge: "FULL EDIT · SUGGESTION · VIEW ONLY",
   },
@@ -29,10 +29,10 @@ const FEATURES = [
     title: "Availability Aggregation & Best Time Engine",
     description:
       "Sync busy blocks from Google Calendar with event titles stripped by default, paint Open or Negotiable time windows, and surface the top 3 optimal equilibrium slots.",
-    image: "/showcase/calendar.png",
+    image: "/showcase/calendar-v2.png",
     alt: "Communal Availability Calendar",
     width: 1024,
-    height: 656,
+    height: 574,
     icon: Calendar,
     badge: "PRIVACY BY DEFAULT · LIVE SYNC",
   },
@@ -41,10 +41,10 @@ const FEATURES = [
     title: "Short-Form Video Unfurling & Ranked Voting",
     description:
       "Paste YouTube, TikTok, and Instagram links alongside text ideas. Participants rank their top choices and vote/runoff scoring establishes group consensus.",
-    image: "/showcase/brainstorm.png",
+    image: "/showcase/brainstorm-v2.png",
     alt: "Brainstorming Hub",
     width: 1024,
-    height: 669,
+    height: 464,
     icon: LinkIcon,
     badge: "RANKED CHOICE · VOTE CONSENSUS",
   },
@@ -53,10 +53,10 @@ const FEATURES = [
     title: "Shared Meeting & Event Checklist",
     description:
       "Pull top-ranked brainstorm picks or quick-add tasks into a finalized agenda checklist. Reorder items via drag-and-drop and check them off live with your group.",
-    image: "/showcase/agenda.png",
+    image: "/showcase/agenda-v2.png",
     alt: "GroupSync Agenda Checklist",
     width: 1024,
-    height: 460,
+    height: 552,
     icon: Zap,
     badge: "BRAINSTORM SYNC · LIVE CHECKLIST",
   },
@@ -244,6 +244,7 @@ export default function Home() {
                       width={feat.width}
                       height={feat.height}
                       priority={idx === 0}
+                      unoptimized
                       className="w-full h-auto object-cover"
                     />
                   </div>
