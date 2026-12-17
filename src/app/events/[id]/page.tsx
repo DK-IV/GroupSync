@@ -581,7 +581,7 @@ export default function EventPlanningRoom() {
 
     const trimmedTitle = editedTitle.trim();
     const prevTitle = eventDetails.title;
-    setEventDetails({ ...eventDetails, title: trimmedTitle });
+    setEventDetails((prev) => (prev ? { ...prev, title: trimmedTitle } : prev));
 
     const { error } = await supabase
       .from("events")
@@ -590,7 +590,7 @@ export default function EventPlanningRoom() {
       .eq("host_id", user.id);
 
     if (error) {
-      setEventDetails({ ...eventDetails, title: prevTitle });
+      setEventDetails((prev) => (prev ? { ...prev, title: prevTitle } : prev));
       setEditedTitle(prevTitle);
       toast({
         variant: "error",
@@ -611,7 +611,7 @@ export default function EventPlanningRoom() {
     if (!eventDetails || !user || eventDetails.host_id !== user.id) return;
 
     const prevPerm = eventDetails.default_permission;
-    setEventDetails({ ...eventDetails, default_permission: newPerm });
+    setEventDetails((prev) => (prev ? { ...prev, default_permission: newPerm } : prev));
 
     const { error: partErr } = await supabase
       .from("participants")
@@ -620,7 +620,7 @@ export default function EventPlanningRoom() {
       .or(`user_id.is.null,user_id.neq.${user.id}`);
 
     if (partErr) {
-      setEventDetails({ ...eventDetails, default_permission: prevPerm });
+      setEventDetails((prev) => (prev ? { ...prev, default_permission: prevPerm } : prev));
       toast({
         variant: "error",
         code: "PERM_UPDATE_FAILED",
@@ -657,7 +657,7 @@ export default function EventPlanningRoom() {
   const handleStatusChange = async (newStatus: string) => {
     if (!eventDetails || !user || eventDetails.host_id !== user.id) return;
     const prevStatus = eventDetails.status;
-    setEventDetails({ ...eventDetails, status: newStatus });
+    setEventDetails((prev) => (prev ? { ...prev, status: newStatus } : prev));
 
     const { error } = await supabase
       .from("events")
@@ -666,7 +666,7 @@ export default function EventPlanningRoom() {
       .eq("host_id", user.id);
 
     if (error) {
-      setEventDetails({ ...eventDetails, status: prevStatus });
+      setEventDetails((prev) => (prev ? { ...prev, status: prevStatus } : prev));
       toast({
         variant: "error",
         code: "STATUS_FAILED",
@@ -687,12 +687,74 @@ export default function EventPlanningRoom() {
 
   const handleFinalizeToggle = async () => {
     if (!eventDetails || !user || eventDetails.host_id !== user.id) return;
-    const isCurrentlyLocked = eventDetails.status === "planned";
+    const prevStatus = eventDetails.status;
+    const prevPerm = eventDetails.default_permission;
+    const isCurrentlyLocked = prevStatus === "planned";
     const nextStatus = isCurrentlyLocked ? "planning" : "planned";
     const nextPerm: PermissionLevel = isCurrentlyLocked ? "full_edit" : "view_only";
 
-    await handleStatusChange(nextStatus);
-    await handlePermissionModeChange(nextPerm);
+    setEventDetails((prev) =>
+      prev ? { ...prev, status: nextStatus, default_permission: nextPerm } : prev
+    );
+
+    let { error: evErr } = await supabase
+      .from("events")
+      .update({ status: nextStatus, default_permission: nextPerm })
+      .eq("id", eventId)
+      .eq("host_id", user.id);
+
+    if (evErr && evErr.message.includes("default_permission")) {
+      const retry = await supabase
+        .from("events")
+        .update({ status: nextStatus })
+        .eq("id", eventId)
+        .eq("host_id", user.id);
+      evErr = retry.error;
+    }
+
+    if (evErr) {
+      setEventDetails((prev) =>
+        prev ? { ...prev, status: prevStatus, default_permission: prevPerm } : prev
+      );
+      toast({
+        variant: "error",
+        code: "FINALIZE_FAILED",
+        title: "Could not update checklist status",
+        description: formatAppError(evErr),
+      });
+      return;
+    }
+
+    const { error: partErr } = await supabase
+      .from("participants")
+      .update({ permission_level: nextPerm })
+      .eq("event_id", eventId)
+      .or(`user_id.is.null,user_id.neq.${user.id}`);
+
+    if (partErr) {
+      toast({
+        variant: "warning",
+        code: "PERM_SYNC_WARNING",
+        title: nextStatus === "planned" ? "Checklist locked" : "Checklist unlocked",
+        description: `Status updated to ${
+          nextStatus === "planned" ? "Planned" : "Planning"
+        }, though participant permissions had a sync issue: ${formatAppError(partErr)}`,
+      });
+      return;
+    }
+
+    toast({
+      variant: "success",
+      code: nextStatus === "planned" ? "PLANNED" : "REOPENED",
+      title:
+        nextStatus === "planned"
+          ? "Checklist locked & marked Planned"
+          : "Checklist unlocked for editing",
+      description:
+        nextStatus === "planned"
+          ? "Structure is frozen while participants can still check off completed items."
+          : "Session reopened to Planning and Full Edit access restored.",
+    });
   };
 
   // --- 1. Error State (Not Found / Invalid ID / Connection Error) ---

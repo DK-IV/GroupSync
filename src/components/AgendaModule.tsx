@@ -2,6 +2,7 @@
 
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { supabase } from "@/utils/supabase";
+import { sanitizeHttpUrl } from "@/utils/urlSafety";
 import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -34,19 +35,13 @@ import {
   Sparkles,
   Plus,
   ListChecks,
+  Check,
+  StickyNote,
+  ExternalLink,
+  AlertCircle,
 } from "lucide-react";
 
-type ScheduledAgendaItem = {
-  item: AgendaItem;
-  timeLabel: string;
-  isOverflowing: boolean;
-};
-
-function formatDurationBadge(mins: number): string {
-  if (mins < 60) return `${mins}m`;
-  const hrs = (mins / 60).toFixed(1).replace(/\.0$/, "");
-  return `${hrs} hr${hrs === "1" ? "" : "s"}`;
-}
+type FilterMode = "all" | "remaining" | "done";
 
 export default function AgendaModule({
   eventId,
@@ -70,15 +65,25 @@ export default function AgendaModule({
   const [allIdeas, setAllIdeas] = useState<BrainstormIdea[]>([]);
   const [loading, setLoading] = useState(true);
   const [autoGenerating, setAutoGenerating] = useState(false);
+  const [needsChecklistMigration, setNeedsChecklistMigration] = useState(false);
 
-  // Confirm Clear Timeline dialog state
+  // Quick-add custom task state
+  const [quickTitle, setQuickTitle] = useState("");
+  const [quickNote, setQuickNote] = useState("");
+  const [addingCustom, setAddingCustom] = useState(false);
+
+  // Inline note editing & filtering
+  const [filterMode, setFilterMode] = useState<FilterMode>("all");
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [resettingChecks, setResettingChecks] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
+
+  // Confirm Clear Checklist dialog state
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearingLoading, setClearingLoading] = useState(false);
 
-  // Synced configuration state
+  // Optional target date synced to event
   const [dateStr, setDateStr] = useState("");
-  const [startTimeStr, setStartTimeStr] = useState("");
-  const [endTimeStr, setEndTimeStr] = useState("");
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -89,22 +94,20 @@ export default function AgendaModule({
     try {
       const { data: evData } = await supabase
         .from("events")
-        .select("agenda_date, agenda_start_time, agenda_end_time")
+        .select("agenda_date")
         .eq("id", eventId)
         .maybeSingle();
 
       if (evData) {
         setDateStr(evData.agenda_date || startDate || "");
-        setStartTimeStr(evData.agenda_start_time || "");
-        setEndTimeStr(evData.agenda_end_time || "");
       }
 
-      const [{ data, error }, { data: ideasData }] = await Promise.all([
+      const [agendaRes, ideasRes] = await Promise.all([
         supabase
           .from("agenda_items")
           .select(
             `
-            id, event_id, idea_id, duration_mins, order_index,
+            id, event_id, idea_id, custom_title, notes, is_completed, completed_at, completed_by_name, duration_mins, order_index,
             idea:brainstorm_ideas ( title, url, provider_name )
           `
           )
@@ -117,21 +120,61 @@ export default function AgendaModule({
           .order("created_at", { ascending: false }),
       ]);
 
-      if (error) throw error;
-      const formatted = (data || []).map((d) => ({
-        ...d,
-        idea: Array.isArray(d.idea) ? d.idea[0] ?? null : d.idea ?? null,
-      })) as AgendaItem[];
+      let rawItems = agendaRes.data as unknown[] | null;
+
+      if (agendaRes.error) {
+        const msg = agendaRes.error.message.toLowerCase();
+        const isMissingCol =
+          agendaRes.error.code === "42703" ||
+          msg.includes("is_completed") ||
+          msg.includes("custom_title") ||
+          msg.includes("notes");
+
+        if (!isMissingCol) throw agendaRes.error;
+
+        setNeedsChecklistMigration(true);
+        const legacyRes = await supabase
+          .from("agenda_items")
+          .select(
+            `
+            id, event_id, idea_id, duration_mins, order_index,
+            idea:brainstorm_ideas ( title, url, provider_name )
+          `
+          )
+          .eq("event_id", eventId)
+          .order("order_index", { ascending: true });
+
+        if (legacyRes.error) throw legacyRes.error;
+        rawItems = (legacyRes.data || []).map((d) => ({
+          ...d,
+          custom_title: null,
+          notes: null,
+          is_completed: false,
+          completed_at: null,
+          completed_by_name: null,
+        }));
+      } else {
+        setNeedsChecklistMigration(false);
+      }
+
+      const formatted = (rawItems || []).map((row) => {
+        const d = row as Record<string, unknown>;
+        return {
+          ...d,
+          is_completed: Boolean(d.is_completed),
+          idea: Array.isArray(d.idea) ? d.idea[0] ?? null : d.idea ?? null,
+        } as AgendaItem;
+      });
       setItems(formatted);
 
-      if (ideasData) {
-        setAllIdeas(ideasData as BrainstormIdea[]);
+      if (ideasRes.data) {
+        setAllIdeas(ideasRes.data as BrainstormIdea[]);
       }
     } catch (err) {
       toast({
         variant: "error",
         code: "AGENDA_LOAD_FAILED",
-        title: "Failed to load agenda",
+        title: "Failed to load checklist",
         description: formatAppError(err),
       });
     } finally {
@@ -172,37 +215,33 @@ export default function AgendaModule({
     };
   }, [eventId, fetchAgenda]);
 
-  const updateEventBounds = async (
-    field: "agenda_date" | "agenda_start_time" | "agenda_end_time",
-    val: string
-  ) => {
+  const updateAgendaDate = async (val: string) => {
     if (!canEdit) return;
-    if (field === "agenda_date") setDateStr(val);
-    if (field === "agenda_start_time") setStartTimeStr(val);
-    if (field === "agenda_end_time") setEndTimeStr(val);
+    setDateStr(val);
 
     const { error } = await supabase
       .from("events")
-      .update({ [field]: val || null })
+      .update({ agenda_date: val || null })
       .eq("id", eventId);
 
     if (error) {
       toast({
         variant: "error",
-        code: "BOUNDS_SAVE_FAILED",
-        title: "Failed to save schedule window",
+        code: "DATE_SAVE_FAILED",
+        title: "Failed to save target date",
         description: formatAppError(error),
       });
     }
   };
 
   const handleDragEnd = async (event: DragEndEvent) => {
-    if (!canEdit) return;
+    if (!canEdit || filterMode !== "all") return;
     const { active, over } = event;
 
     if (over && active.id !== over.id) {
       const oldIndex = items.findIndex((item) => item.id === active.id);
       const newIndex = items.findIndex((item) => item.id === over.id);
+      if (oldIndex < 0 || newIndex < 0) return;
 
       const reordered = arrayMove(items, oldIndex, newIndex);
       setItems(reordered.map((item, index) => ({ ...item, order_index: index })));
@@ -226,25 +265,210 @@ export default function AgendaModule({
     }
   };
 
-  const updateDuration = async (id: string, newDuration: number) => {
-    if (!canEdit) return;
+  const handleToggleComplete = async (item: AgendaItem) => {
+    const nextCompleted = !Boolean(item.is_completed);
     const previous = items;
+
     setItems((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, duration_mins: newDuration } : item))
+      prev.map((row) =>
+        row.id === item.id
+          ? {
+              ...row,
+              is_completed: nextCompleted,
+              completed_at: nextCompleted ? new Date().toISOString() : null,
+              completed_by_name: nextCompleted ? row.completed_by_name || "You" : null,
+            }
+          : row
+      )
     );
-    const { error } = await supabase
-      .from("agenda_items")
-      .update({ duration_mins: newDuration })
-      .eq("id", id);
+
+    const { data, error } = await supabase.rpc("toggle_agenda_item_completion", {
+      p_item_id: item.id,
+      p_is_completed: nextCompleted,
+    });
+
+    const isMissingRpc =
+      error?.code === "PGRST202" ||
+      (error?.message || "").toLowerCase().includes("toggle_agenda_item_completion");
+
+    if (isMissingRpc) {
+      if (canEdit && !needsChecklistMigration) {
+        const { error: updErr } = await supabase
+          .from("agenda_items")
+          .update({
+            is_completed: nextCompleted,
+            completed_at: nextCompleted ? new Date().toISOString() : null,
+          })
+          .eq("id", item.id);
+        if (!updErr) return;
+      }
+
+      setItems(previous);
+      toast({
+        variant: "warning",
+        code: "MIGRATION_REQUIRED",
+        title: "Checklist SQL update required",
+        description:
+          "Run supabase_agenda_checklist_migration.sql in your Supabase SQL Editor to enable live checklist checkoffs.",
+      });
+      return;
+    }
 
     if (error) {
       setItems(previous);
       toast({
         variant: "error",
-        code: "DURATION_FAILED",
-        title: "Could not update duration",
+        code: "CHECK_FAILED",
+        title: "Could not update checklist item",
         description: formatAppError(error),
       });
+      return;
+    }
+
+    const updated = Array.isArray(data) ? data[0] : null;
+    if (updated) {
+      setItems((prev) =>
+        prev.map((row) =>
+          row.id === item.id
+            ? {
+                ...row,
+                is_completed: Boolean(updated.is_completed),
+                completed_at: (updated.completed_at as string | null) ?? null,
+                completed_by_name: (updated.completed_by_name as string | null) ?? null,
+              }
+            : row
+        )
+      );
+    }
+  };
+
+  const handleResetCheckmarks = async () => {
+    if (!canEdit || resettingChecks) return;
+    const checkedItems = items.filter((i) => i.is_completed);
+    if (checkedItems.length === 0) return;
+
+    setResettingChecks(true);
+    const previous = items;
+    setItems((prev) =>
+      prev.map((row) => ({
+        ...row,
+        is_completed: false,
+        completed_at: null,
+        completed_by_name: null,
+      }))
+    );
+
+    try {
+      const results = await Promise.all(
+        checkedItems.map((i) =>
+          supabase.rpc("toggle_agenda_item_completion", {
+            p_item_id: i.id,
+            p_is_completed: false,
+          })
+        )
+      );
+      const firstErr = results.find((r) => r.error)?.error;
+      if (firstErr) throw firstErr;
+
+      toast({
+        variant: "success",
+        title: "Checkmarks reset",
+        description: `Unchecked ${checkedItems.length} completed item(s).`,
+      });
+    } catch (err: unknown) {
+      setItems(previous);
+      toast({
+        variant: "error",
+        code: "RESET_CHECKS_FAILED",
+        title: "Could not reset checkmarks",
+        description: formatAppError(err),
+      });
+    } finally {
+      setResettingChecks(false);
+    }
+  };
+
+  const handleSaveNote = async (itemId: string, noteText: string) => {
+    if (!canEdit) return;
+    const trimmed = noteText.trim();
+    const previous = items;
+    setItems((prev) =>
+      prev.map((row) => (row.id === itemId ? { ...row, notes: trimmed || null } : row))
+    );
+    setEditingNoteId(null);
+
+    const { error } = await supabase
+      .from("agenda_items")
+      .update({ notes: trimmed || null })
+      .eq("id", itemId);
+
+    if (error) {
+      setItems(previous);
+      toast({
+        variant: "error",
+        code: "NOTE_SAVE_FAILED",
+        title: "Could not save item note",
+        description: formatAppError(error),
+      });
+    }
+  };
+
+  const handleQuickAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEdit || addingCustom) return;
+    const trimmedTitle = quickTitle.trim();
+    const trimmedNote = quickNote.trim();
+    if (!trimmedTitle) return;
+
+    setAddingCustom(true);
+    try {
+      const nextOrder =
+        items.length > 0 ? Math.max(...items.map((i) => i.order_index)) + 1 : 0;
+
+      const { error } = await supabase.from("agenda_items").insert([
+        {
+          event_id: eventId,
+          idea_id: null,
+          custom_title: trimmedTitle,
+          notes: trimmedNote || null,
+          duration_mins: 60,
+          order_index: nextOrder,
+          is_completed: false,
+        },
+      ]);
+
+      if (error) {
+        const lower = error.message.toLowerCase();
+        if (lower.includes("null value in column") || lower.includes("custom_title")) {
+          toast({
+            variant: "warning",
+            code: "MIGRATION_REQUIRED",
+            title: "Checklist SQL update required",
+            description:
+              "Run supabase_agenda_checklist_migration.sql in Supabase SQL Editor to add standalone checklist tasks.",
+          });
+        } else {
+          toast({
+            variant: "error",
+            code: "ADD_TASK_FAILED",
+            title: "Failed to add checklist item",
+            description: formatAppError(error),
+          });
+        }
+        return;
+      }
+
+      setQuickTitle("");
+      setQuickNote("");
+      toast({
+        variant: "success",
+        code: "ADDED",
+        title: "Added to checklist",
+        description: `"${trimmedTitle}" is ready on the agenda checklist.`,
+      });
+      await fetchAgenda();
+    } finally {
+      setAddingCustom(false);
     }
   };
 
@@ -258,13 +482,13 @@ export default function AgendaModule({
       toast({
         variant: "error",
         code: "REMOVE_FAILED",
-        title: "Could not remove block",
+        title: "Could not remove item",
         description: formatAppError(error),
       });
     }
   };
 
-  const confirmClearTimeline = async () => {
+  const confirmClearChecklist = async () => {
     if (!canEdit || items.length === 0) return;
     setClearingLoading(true);
     const previous = items;
@@ -279,14 +503,14 @@ export default function AgendaModule({
       toast({
         variant: "error",
         code: "CLEAR_FAILED",
-        title: "Failed to clear timeline",
+        title: "Failed to clear checklist",
         description: formatAppError(error),
       });
     } else {
       toast({
         variant: "success",
-        title: "Timeline cleared",
-        description: "All blocks were returned to the Unscheduled Pool.",
+        title: "Checklist cleared",
+        description: "Brainstorm ideas remain available in the backlog on the right.",
       });
     }
   };
@@ -315,7 +539,7 @@ export default function AgendaModule({
     } else {
       toast({
         variant: "success",
-        title: "Added to timeline",
+        title: "Added to checklist",
       });
       fetchAgenda();
     }
@@ -339,7 +563,7 @@ export default function AgendaModule({
         toast({
           variant: "info",
           title: "No brainstorm pitches yet",
-          description: "Submit ideas in the Brainstorm tab first to auto-generate a timeline.",
+          description: "Submit ideas in the Brainstorm tab first to pull top picks here.",
         });
         return;
       }
@@ -352,7 +576,7 @@ export default function AgendaModule({
       });
 
       const sorted = [...pool].sort((a, b) => (points[b.id] || 0) - (points[a.id] || 0));
-      const existingIds = new Set(items.map((i) => i.idea_id));
+      const existingIds = new Set(items.map((i) => i.idea_id).filter(Boolean));
       let nextOrder =
         items.length > 0 ? Math.max(...items.map((i) => i.order_index)) + 1 : 0;
 
@@ -369,8 +593,8 @@ export default function AgendaModule({
       if (toInsert.length === 0) {
         toast({
           variant: "info",
-          title: "Already scheduled",
-          description: "Top 3 ranked ideas are already on the timeline.",
+          title: "Already on checklist",
+          description: "Top 3 ranked ideas are already in your agenda checklist.",
         });
         return;
       }
@@ -380,16 +604,16 @@ export default function AgendaModule({
 
       toast({
         variant: "success",
-        code: "GENERATED",
-        title: `Scheduled ${toInsert.length} top pick(s)`,
-        description: "Drag blocks to adjust order or change durations.",
+        code: "CHECKLIST UPDATED",
+        title: `Added ${toInsert.length} top pick(s)`,
+        description: "Drag items to reorder, add notes, or check them off live.",
       });
       fetchAgenda();
     } catch (err: unknown) {
       toast({
         variant: "error",
         code: "AUTOGEN_FAILED",
-        title: "Could not auto-generate agenda",
+        title: "Could not pull top ideas",
         description: formatAppError(err),
       });
     } finally {
@@ -397,96 +621,27 @@ export default function AgendaModule({
     }
   };
 
-  // Pure calculation of scheduled time blocks & summary KPIs
-  const { scheduledItems, totalMins, anyOverflow, endpointLabel, bufferText } = useMemo(() => {
-    const hasStartTime = Boolean(startTimeStr);
-    const hasEndTime = Boolean(endTimeStr);
+  const { completedCount, remainingCount, progressPct } = useMemo(() => {
+    const done = items.filter((i) => Boolean(i.is_completed)).length;
+    const total = items.length;
+    const rem = total - done;
+    const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+    return { completedCount: done, remainingCount: rem, progressPct: pct };
+  }, [items]);
 
-    let runningMs = 0;
-    let initialMs = 0;
-    if (hasStartTime) {
-      const base = new Date();
-      const [startHour, startMinute] = startTimeStr.split(":").map(Number);
-      base.setHours(startHour, startMinute || 0, 0, 0);
-      runningMs = base.getTime();
-      initialMs = runningMs;
+  const indexedItems = useMemo(() => {
+    const withIndex = items.map((item, idx) => ({ item, stepNumber: idx + 1 }));
+    if (filterMode === "remaining") {
+      return withIndex.filter(({ item }) => !item.is_completed);
     }
-
-    let masterEndMs = 0;
-    if (hasEndTime) {
-      const endBase = new Date();
-      const [endHour, endMinute] = endTimeStr.split(":").map(Number);
-      endBase.setHours(endHour, endMinute || 0, 0, 0);
-      masterEndMs = endBase.getTime();
+    if (filterMode === "done") {
+      return withIndex.filter(({ item }) => Boolean(item.is_completed));
     }
+    return withIndex;
+  }, [items, filterMode]);
 
-    let accumulatedMins = 0;
-    let overflowFlag = false;
-    const result: ScheduledAgendaItem[] = [];
-
-    for (const item of items) {
-      if (hasStartTime) {
-        const blockStartStr = new Date(runningMs).toLocaleTimeString([], {
-          hour: "numeric",
-          minute: "2-digit",
-        });
-        runningMs += item.duration_mins * 60000;
-        const blockEndStr = new Date(runningMs).toLocaleTimeString([], {
-          hour: "numeric",
-          minute: "2-digit",
-        });
-        const overflowing = hasEndTime ? runningMs > masterEndMs : false;
-        if (overflowing) overflowFlag = true;
-        result.push({
-          item,
-          timeLabel: `${blockStartStr} – ${blockEndStr}`,
-          isOverflowing: overflowing,
-        });
-      } else {
-        const startOffset = accumulatedMins;
-        accumulatedMins += item.duration_mins;
-        result.push({
-          item,
-          timeLabel: `T+${startOffset}m – ${accumulatedMins}m`,
-          isOverflowing: false,
-        });
-      }
-    }
-
-    const totalDurationMins = items.reduce((acc, i) => acc + i.duration_mins, 0);
-
-    let endpoint = "Set Start Time";
-    if (hasStartTime) {
-      const sLabel = new Date(initialMs).toLocaleTimeString([], {
-        hour: "numeric",
-        minute: "2-digit",
-      });
-      const eLabel = new Date(runningMs).toLocaleTimeString([], {
-        hour: "numeric",
-        minute: "2-digit",
-      });
-      endpoint = `${sLabel} – ${eLabel}`;
-    } else if (totalDurationMins > 0) {
-      endpoint = `${totalDurationMins}m total`;
-    }
-
-    let buffer = "FLEXIBLE";
-    if (hasStartTime && hasEndTime) {
-      const diffMins = Math.round((masterEndMs - runningMs) / 60000);
-      buffer = diffMins >= 0 ? `${diffMins}m BUFFER` : `${Math.abs(diffMins)}m OVER`;
-    }
-
-    return {
-      scheduledItems: result,
-      totalMins: totalDurationMins,
-      anyOverflow: overflowFlag,
-      endpointLabel: endpoint,
-      bufferText: buffer,
-    };
-  }, [items, startTimeStr, endTimeStr]);
-
-  const unscheduledPool = useMemo(() => {
-    const scheduledIds = new Set(items.map((i) => i.idea_id));
+  const unaddedIdeas = useMemo(() => {
+    const scheduledIds = new Set(items.map((i) => i.idea_id).filter(Boolean));
     return allIdeas.filter((idea) => !scheduledIds.has(idea.id));
   }, [allIdeas, items]);
 
@@ -500,15 +655,29 @@ export default function AgendaModule({
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
       {/* Left Primary Column */}
       <section className="lg:col-span-8 flex flex-col gap-gutter-md">
-        {/* Schedule Execution Control Header */}
+        {needsChecklistMigration && (
+          <div
+            role="status"
+            className="rounded-md border border-status-negotiable bg-status-negotiable-container text-on-status-negotiable-container px-gutter-lg py-gutter-md flex items-start gap-gutter-sm"
+          >
+            <AlertCircle size={17} className="shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="font-body text-body-sm">
+              <strong>Checklist database upgrade needed:</strong> Run{" "}
+              <code className="font-mono text-mono-sm">supabase_agenda_checklist_migration.sql</code>{" "}
+              in your Supabase SQL Editor to enable custom quick-add items, notes, and live checkoffs.
+            </div>
+          </div>
+        )}
+
+        {/* Agenda Checklist Control Header */}
         <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
           <div className="flex flex-wrap items-center justify-between gap-gutter-md">
             <div>
               <span className="font-label text-label-sm text-on-surface-variant">
-                SCHEDULE EXECUTION
+                FINALIZED AGENDA CHECKLIST
               </span>
               <h2 className="font-headline text-headline-md text-on-surface">
-                Auto-Generated Run of Show
+                Meeting &amp; Event Checklist
               </h2>
             </div>
 
@@ -521,7 +690,7 @@ export default function AgendaModule({
                     className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-surface-lowest text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-low"
                   >
                     <RotateCcw size={14} aria-hidden="true" />
-                    <span>Clear Timeline</span>
+                    <span>Clear Checklist</span>
                   </button>
                 )}
 
@@ -532,13 +701,13 @@ export default function AgendaModule({
                   className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
                 >
                   <Sparkles size={15} aria-hidden="true" />
-                  <span>{autoGenerating ? "Generating..." : "Auto-Generate from Top 3"}</span>
+                  <span>{autoGenerating ? "Pulling Picks..." : "Pull Top 3 from Brainstorm"}</span>
                 </button>
               </div>
             ) : (
-              <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-negotiable-container text-on-status-negotiable-container font-mono text-mono-sm">
+              <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm">
                 <Lock size={12} aria-hidden="true" />
-                READ-ONLY
+                LOCKED · LIVE CHECKOFF ACTIVE
               </span>
             )}
           </div>
@@ -546,93 +715,154 @@ export default function AgendaModule({
           <div className="pt-gutter-sm border-t border-outline-variant flex flex-wrap items-center justify-between gap-gutter-md">
             <div className="flex flex-wrap items-center gap-gutter-md">
               <div className="flex items-center gap-gutter-xs">
-                <span className="font-label text-label-sm text-on-surface-variant">DATE:</span>
+                <span className="font-label text-label-sm text-on-surface-variant">
+                  EVENT DATE:
+                </span>
                 <input
                   type="date"
                   disabled={!canEdit}
                   value={dateStr}
                   min={startDate || undefined}
                   max={endDate || undefined}
-                  onChange={(e) => updateEventBounds("agenda_date", e.target.value)}
+                  onChange={(e) => updateAgendaDate(e.target.value)}
                   className="rounded border border-outline-variant bg-surface-low px-gutter-sm py-gutter-xs font-mono text-mono-sm text-on-surface disabled:opacity-60"
                 />
-              </div>
-
-              <div className="flex items-center gap-gutter-xs">
-                <span className="font-label text-label-sm text-on-surface-variant">START:</span>
-                <input
-                  type="time"
-                  disabled={!canEdit}
-                  value={startTimeStr}
-                  onChange={(e) => updateEventBounds("agenda_start_time", e.target.value)}
-                  className="rounded border border-outline-variant bg-surface-low px-gutter-sm py-gutter-xs font-mono text-mono-sm text-on-surface disabled:opacity-60"
-                />
-                {canEdit && startTimeStr && (
+                {canEdit && dateStr && (
                   <button
                     type="button"
-                    onClick={() => updateEventBounds("agenda_start_time", "")}
+                    onClick={() => updateAgendaDate("")}
                     className="text-on-surface-variant hover:text-on-surface px-1 font-mono text-mono-md"
-                    aria-label="Clear start time"
+                    aria-label="Clear event date"
                   >
                     &times;
                   </button>
                 )}
               </div>
 
-              <div className="flex items-center gap-gutter-xs">
-                <span className="font-label text-label-sm text-on-surface-variant">
-                  END LIMIT:
-                </span>
-                <input
-                  type="time"
-                  disabled={!canEdit}
-                  value={endTimeStr}
-                  onChange={(e) => updateEventBounds("agenda_end_time", e.target.value)}
-                  className="rounded border border-outline-variant bg-surface-low px-gutter-sm py-gutter-xs font-mono text-mono-sm text-on-surface disabled:opacity-60"
-                />
-                {canEdit && endTimeStr && (
-                  <button
-                    type="button"
-                    onClick={() => updateEventBounds("agenda_end_time", "")}
-                    className="text-on-surface-variant hover:text-on-surface px-1 font-mono text-mono-md"
-                    aria-label="Clear end time"
-                  >
-                    &times;
-                  </button>
-                )}
+              {/* Filter Tabs */}
+              <div
+                role="tablist"
+                aria-label="Filter checklist items"
+                className="inline-flex items-center p-gutter-xs rounded bg-surface-container border border-outline-variant gap-gutter-xs"
+              >
+                {(
+                  [
+                    ["all", `All (${items.length})`],
+                    ["remaining", `Remaining (${remainingCount})`],
+                    ["done", `Done (${completedCount})`],
+                  ] as [FilterMode, string][]
+                ).map(([mode, label]) => {
+                  const selected = filterMode === mode;
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => setFilterMode(mode)}
+                      className={`btn-press px-gutter-sm py-1 rounded-sm font-label text-label-sm ${
+                        selected
+                          ? "bg-surface-lowest text-on-surface border border-outline-variant"
+                          : "text-on-surface-variant hover:text-on-surface"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
             <span className="font-mono text-mono-sm text-on-surface-variant">
-              {canEdit ? "DRAG BLOCKS TO REORDER" : "LOCKED RUN OF SHOW"}
+              {canEdit
+                ? filterMode === "all"
+                  ? "DRAG ITEMS TO REORDER · CHECK TO COMPLETE"
+                  : "SWITCH TO ALL TO REORDER"
+                : "CLICK CHECKBOXES AS YOU COMPLETE ITEMS"}
             </span>
           </div>
         </div>
 
-        {/* Timeline Ledger or Empty State */}
+        {/* Quick-Add Checklist Item Form */}
+        {canEdit && (
+          <form
+            onSubmit={handleQuickAdd}
+            className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-col sm:flex-row items-stretch sm:items-center gap-gutter-sm"
+          >
+            <input
+              type="text"
+              maxLength={140}
+              required
+              placeholder="Add an agenda task or item (e.g., Book venue, Confirm reservations)..."
+              value={quickTitle}
+              onChange={(e) => setQuickTitle(e.target.value)}
+              className="flex-1 rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-sm font-body text-body-md text-on-surface"
+            />
+            <input
+              type="text"
+              maxLength={240}
+              placeholder="Optional note..."
+              value={quickNote}
+              onChange={(e) => setQuickNote(e.target.value)}
+              className="sm:w-52 rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-sm font-body text-body-md text-on-surface"
+            />
+            <button
+              type="submit"
+              disabled={addingCustom || !quickTitle.trim()}
+              className="btn-press inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-50 shrink-0"
+            >
+              <Plus size={15} aria-hidden="true" />
+              <span>{addingCustom ? "Adding..." : "Add Item"}</span>
+            </button>
+          </form>
+        )}
+
+        {/* Checklist Items or Empty State */}
         {items.length === 0 ? (
           <EmptyState
             icon={<ListChecks size={22} aria-hidden="true" />}
-            kicker={allIdeas.length > 0 ? "TIMELINE READY" : "NO PITCHES AVAILABLE"}
+            kicker={allIdeas.length > 0 ? "CHECKLIST READY" : "NO ITEMS YET"}
             title={
-              allIdeas.length > 0 ? "Timeline Cleared" : "No Brainstorm Ideas to Schedule Yet"
+              allIdeas.length > 0
+                ? "Your Agenda Checklist Is Empty"
+                : "Build Your Meeting or Event Checklist"
             }
             description={
               allIdeas.length > 0
                 ? canEdit
-                  ? "Generate a sequence from your top Borda-ranked ideas or add items from the Unscheduled Pool on the right."
-                  : "No activities are currently scheduled on this timeline."
-                : "Head over to the Brainstorm tab to submit video links or activity ideas, then return here to assemble your run of show."
+                  ? "Pull your top-voted pitches from Brainstorm, add items from the Backlog on the right, or type a task above."
+                  : "No items have been added to this checklist yet."
+                : canEdit
+                ? "Add tasks directly above, or submit & vote on ideas in the Brainstorm tab and pull your favorites into this checklist."
+                : "Check back once the host adds items to the checklist."
             }
             action={
               canEdit && allIdeas.length > 0
                 ? {
-                    label: autoGenerating ? "Generating..." : "Auto-Generate from Top 3",
+                    label: autoGenerating ? "Pulling Picks..." : "Pull Top 3 from Brainstorm",
                     onClick: handleAutoGenerateTop3,
                   }
                 : undefined
             }
           />
+        ) : indexedItems.length === 0 ? (
+          <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-xl text-center flex flex-col items-center gap-gutter-sm">
+            <span className="font-mono text-mono-sm text-on-surface-variant uppercase">
+              {filterMode === "remaining" ? "ALL ITEMS COMPLETED" : "NO COMPLETED ITEMS YET"}
+            </span>
+            <p className="font-body text-body-md text-on-surface-variant">
+              {filterMode === "remaining"
+                ? "Everything on this agenda checklist is checked off."
+                : "Tick any checklist item to track what your group has finished."}
+            </p>
+            <button
+              type="button"
+              onClick={() => setFilterMode("all")}
+              className="btn-press px-gutter-md py-gutter-xs rounded border border-outline-variant bg-surface-low font-label text-label-sm text-on-surface hover:bg-surface-container"
+            >
+              Show All ({items.length})
+            </button>
+          </div>
         ) : (
           <DndContext
             sensors={sensors}
@@ -640,18 +870,22 @@ export default function AgendaModule({
             onDragEnd={handleDragEnd}
           >
             <SortableContext
-              items={items.map((i) => i.id)}
+              items={indexedItems.map(({ item }) => item.id)}
               strategy={verticalListSortingStrategy}
             >
-              <div className="flex flex-col gap-gutter-md">
-                {scheduledItems.map(({ item, timeLabel, isOverflowing }) => (
-                  <SortableAgendaCard
+              <div className="flex flex-col gap-gutter-sm">
+                {indexedItems.map(({ item, stepNumber }) => (
+                  <SortableChecklistCard
                     key={item.id}
                     item={item}
-                    timeLabel={timeLabel}
-                    isOverflowing={isOverflowing}
+                    stepNumber={stepNumber}
                     canEdit={canEdit}
-                    onUpdateDuration={updateDuration}
+                    canDrag={canEdit && filterMode === "all"}
+                    isEditingNote={editingNoteId === item.id}
+                    onToggleComplete={handleToggleComplete}
+                    onStartEditNote={() => setEditingNoteId(item.id)}
+                    onCancelEditNote={() => setEditingNoteId(null)}
+                    onSaveNote={handleSaveNote}
                     onRemove={removeFromAgenda}
                   />
                 ))}
@@ -663,75 +897,87 @@ export default function AgendaModule({
 
       {/* Right Intelligence Rail */}
       <aside className="lg:col-span-4 flex flex-col gap-gutter-md">
+        {/* Completion Progress Card */}
         <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
           <header className="flex items-center justify-between gap-gutter-sm">
             <div>
               <span className="font-label text-label-sm text-on-surface-variant">
-                TERMINAL SUMMARY
+                COMPLETION TRACKER
               </span>
               <h2 className="font-headline text-headline-md text-on-surface">
-                Window &amp; Capacity
+                Agenda Progress
               </h2>
             </div>
             <span
               className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums ${
-                anyOverflow
-                  ? "bg-status-busy-container text-on-status-busy-container"
-                  : "bg-status-open-container text-on-status-open-container"
+                items.length > 0 && remainingCount === 0
+                  ? "bg-status-open text-on-status-open"
+                  : completedCount > 0
+                  ? "bg-status-open-container text-on-status-open-container"
+                  : "bg-surface-container text-on-surface-variant"
               }`}
             >
-              {anyOverflow ? "OVER LIMIT" : "ON SCHEDULE"}
+              {items.length > 0 && remainingCount === 0
+                ? "ALL DONE"
+                : completedCount > 0
+                ? `${progressPct}% DONE`
+                : "NOT STARTED"}
             </span>
           </header>
 
+          {/* Progress Bar */}
+          <div className="flex flex-col gap-gutter-xs">
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progressPct}
+              aria-label="Checklist completion progress"
+              className="h-2.5 w-full rounded-full bg-surface-container overflow-hidden border border-outline-variant"
+            >
+              <div
+                className="h-full bg-status-open transition-all duration-300"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 gap-gutter-sm">
             <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex flex-col gap-gutter-xs">
-              <span className="font-label text-label-sm text-on-surface-variant">
-                TOTAL DURATION
-              </span>
+              <span className="font-label text-label-sm text-on-surface-variant">COMPLETED</span>
               <span className="font-mono text-headline-md text-on-surface tabular-nums">
-                {formatDurationBadge(totalMins)}
+                {completedCount} / {items.length}
               </span>
-              <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
-                {totalMins} mins total
+              <span className="font-mono text-mono-sm text-on-surface-variant">
+                Checked off
               </span>
             </div>
 
             <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex flex-col gap-gutter-xs">
-              <span className="font-label text-label-sm text-on-surface-variant">
-                ACTIVE BLOCKS
-              </span>
+              <span className="font-label text-label-sm text-on-surface-variant">REMAINING</span>
               <span className="font-mono text-headline-md text-on-surface tabular-nums">
-                {items.length}
+                {remainingCount}
               </span>
               <span className="font-mono text-mono-sm text-on-surface-variant">
-                Scheduled items
+                Still to do
               </span>
             </div>
           </div>
 
-          <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex items-center justify-between gap-gutter-sm">
-            <div className="flex flex-col min-w-0">
-              <span className="font-label text-label-sm text-on-surface-variant">
-                WINDOW ENDPOINT
-              </span>
-              <span className="font-mono text-mono-md text-on-surface tabular-nums truncate">
-                {endpointLabel}
-              </span>
-            </div>
-            <span
-              className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums shrink-0 ${
-                anyOverflow
-                  ? "bg-status-busy-container text-on-status-busy-container"
-                  : "bg-secondary-container text-on-secondary-container"
-              }`}
+          {canEdit && completedCount > 0 && (
+            <button
+              type="button"
+              disabled={resettingChecks}
+              onClick={handleResetCheckmarks}
+              className="btn-press w-full inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-sm text-on-surface hover:bg-surface-low disabled:opacity-60"
             >
-              {bufferText}
-            </span>
-          </div>
+              <RotateCcw size={13} aria-hidden="true" />
+              <span>{resettingChecks ? "Resetting..." : "Reset Checkmarks"}</span>
+            </button>
+          )}
         </section>
 
-        {/* Unscheduled Ideas Pool */}
+        {/* Brainstorm Ideas Backlog */}
         <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md">
           <header className="flex items-center justify-between gap-gutter-sm">
             <div>
@@ -739,23 +985,23 @@ export default function AgendaModule({
                 BRAINSTORM BACKLOG
               </span>
               <h2 className="font-headline text-headline-md text-on-surface">
-                Unscheduled Pool
+                Ready to Add
               </h2>
             </div>
             <span className="font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm bg-surface-container text-on-surface tabular-nums">
-              {unscheduledPool.length} {unscheduledPool.length === 1 ? "ITEM" : "ITEMS"}
+              {unaddedIdeas.length} {unaddedIdeas.length === 1 ? "IDEA" : "IDEAS"}
             </span>
           </header>
 
-          {unscheduledPool.length === 0 ? (
+          {unaddedIdeas.length === 0 ? (
             <div className="rounded border border-dashed border-outline-variant p-gutter-md text-center font-body text-body-sm text-on-surface-variant">
               {allIdeas.length === 0
-                ? "Submitted brainstorm ideas will appear here for quick scheduling."
-                : "All brainstormed ideas are scheduled on your timeline."}
+                ? "Submitted brainstorm ideas will appear here so you can add them with one click."
+                : "All brainstormed ideas are already on your checklist."}
             </div>
           ) : (
             <div className="flex flex-col gap-gutter-sm">
-              {unscheduledPool.map((idea) => (
+              {unaddedIdeas.map((idea) => (
                 <div
                   key={idea.id}
                   className="rounded bg-surface-low border border-outline-variant p-gutter-sm flex items-center justify-between gap-gutter-sm"
@@ -793,7 +1039,7 @@ export default function AgendaModule({
                   HOST EXECUTION
                 </span>
                 <h2 className="font-headline text-headline-md text-on-surface">
-                  Finalize Run of Show
+                  Finalize Agenda
                 </h2>
               </div>
               <span className="font-mono text-mono-sm text-on-surface-variant uppercase">
@@ -803,14 +1049,23 @@ export default function AgendaModule({
 
             <p className="font-body text-body-sm text-on-surface-variant">
               {isLocked
-                ? "The agenda is currently finalized and guests are set to View-Only mode."
-                : "Locking the agenda marks this session as Planned and switches non-hosts to View-Only."}
+                ? "Checklist items and order are locked. Everyone in the session can still check off completed items live."
+                : "Locking the checklist freezes its items and order while letting the whole group check things off live."}
             </p>
 
             <button
               type="button"
-              onClick={onFinalizeToggle}
-              className={`btn-press w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded font-label text-label-lg ${
+              disabled={finalizing}
+              onClick={async () => {
+                if (finalizing) return;
+                setFinalizing(true);
+                try {
+                  await onFinalizeToggle();
+                } finally {
+                  setFinalizing(false);
+                }
+              }}
+              className={`btn-press w-full inline-flex items-center justify-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded font-label text-label-lg disabled:opacity-60 ${
                 isLocked
                   ? "bg-surface-lowest text-on-surface border border-outline-variant hover:bg-surface-low"
                   : "bg-primary text-on-primary hover:opacity-90"
@@ -819,12 +1074,12 @@ export default function AgendaModule({
               {isLocked ? (
                 <>
                   <Unlock size={15} aria-hidden="true" />
-                  <span>Unlock for Editing</span>
+                  <span>{finalizing ? "Unlocking..." : "Unlock Structure"}</span>
                 </>
               ) : (
                 <>
                   <Lock size={15} aria-hidden="true" />
-                  <span>Lock Final Agenda</span>
+                  <span>{finalizing ? "Locking..." : "Lock Final Checklist"}</span>
                 </>
               )}
             </button>
@@ -832,41 +1087,51 @@ export default function AgendaModule({
         )}
       </aside>
 
-      {/* Confirm Clear Timeline Dialog */}
+      {/* Confirm Clear Checklist Dialog */}
       <ConfirmDialog
         open={clearConfirmOpen}
         variant="danger"
-        kicker="RESET TIMELINE"
-        title="Clear Entire Timeline?"
-        description="This removes all scheduled blocks from the timeline and returns them to your Unscheduled Pool. Your brainstorm pitches and votes remain safe."
-        confirmLabel="Clear Timeline"
+        kicker="RESET CHECKLIST"
+        title="Clear Entire Checklist?"
+        description="This removes all items from the checklist. Your brainstorm pitches and votes remain safe in the Brainstorm Backlog."
+        confirmLabel="Clear Checklist"
         loading={clearingLoading}
-        onConfirm={confirmClearTimeline}
+        onConfirm={confirmClearChecklist}
         onCancel={() => setClearConfirmOpen(false)}
       />
     </div>
   );
 }
 
-function SortableAgendaCard({
+function SortableChecklistCard({
   item,
-  timeLabel,
-  isOverflowing,
+  stepNumber,
   canEdit,
-  onUpdateDuration,
+  canDrag,
+  isEditingNote,
+  onToggleComplete,
+  onStartEditNote,
+  onCancelEditNote,
+  onSaveNote,
   onRemove,
 }: {
   item: AgendaItem;
-  timeLabel: string;
-  isOverflowing: boolean;
+  stepNumber: number;
   canEdit: boolean;
-  onUpdateDuration: (id: string, v: number) => void;
+  canDrag: boolean;
+  isEditingNote: boolean;
+  onToggleComplete: (item: AgendaItem) => void;
+  onStartEditNote: () => void;
+  onCancelEditNote: () => void;
+  onSaveNote: (itemId: string, note: string) => void;
   onRemove: (id: string) => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: item.id,
-    disabled: !canEdit,
+    disabled: !canDrag,
   });
+
+  const [noteDraft, setNoteDraft] = useState(item.notes || "");
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -874,94 +1139,174 @@ function SortableAgendaCard({
     zIndex: isDragging ? 100 : 1,
   };
 
+  const title = item.custom_title || item.idea?.title || "Untitled Agenda Item";
+  const isDone = Boolean(item.is_completed);
+  const safeIdeaUrl = sanitizeHttpUrl(item.idea?.url);
+
   return (
     <article
       ref={setNodeRef}
       style={style}
-      className={`bg-surface-lowest border rounded-md p-gutter-lg flex flex-wrap sm:flex-nowrap items-center justify-between gap-gutter-md transition-colors duration-state-change ${
+      className={`bg-surface-lowest border rounded-md p-gutter-md flex flex-col gap-gutter-sm transition-colors duration-state-change ${
         isDragging
           ? "border-primary shadow-md opacity-90"
-          : isOverflowing
-          ? "border-status-busy bg-status-busy-container/20"
+          : isDone
+          ? "border-status-open/45 bg-surface-low/60"
           : "border-outline-variant"
       }`}
     >
-      <div className="flex items-start gap-gutter-md flex-1 min-w-0">
-        {canEdit && (
-          <div
-            {...attributes}
-            {...listeners}
-            className="pt-1 text-on-surface-variant hover:text-on-surface cursor-grab active:cursor-grabbing shrink-0"
-            title="Drag to reorder"
+      <div className="flex items-start justify-between gap-gutter-md">
+        <div className="flex items-start gap-gutter-sm flex-1 min-w-0">
+          {canDrag && (
+            <div
+              {...attributes}
+              {...listeners}
+              className="pt-1 text-on-surface-variant hover:text-on-surface cursor-grab active:cursor-grabbing shrink-0"
+              title="Drag to reorder"
+            >
+              <GripVertical size={17} aria-hidden="true" />
+            </div>
+          )}
+
+          {/* Accessible Checklist Checkbox */}
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={isDone}
+            aria-label={`Mark "${title}" as ${isDone ? "incomplete" : "completed"}`}
+            onClick={() => onToggleComplete(item)}
+            className={`btn-press mt-0.5 w-6 h-6 rounded border flex items-center justify-center shrink-0 transition-colors ${
+              isDone
+                ? "bg-status-open border-status-open text-on-status-open"
+                : "bg-surface-low border-outline hover:border-primary text-transparent"
+            }`}
           >
-            <GripVertical size={18} aria-hidden="true" />
-          </div>
-        )}
+            <Check size={14} strokeWidth={2.75} aria-hidden="true" />
+          </button>
 
-        <div className="flex flex-col gap-gutter-xs flex-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-gutter-sm">
-            <span
-              className={`font-mono text-mono-md tabular-nums ${
-                isOverflowing ? "text-status-busy font-semibold" : "text-on-surface"
-              }`}
-            >
-              {timeLabel}
-            </span>
-            <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
-              · {formatDurationBadge(item.duration_mins)}
-            </span>
-            {item.idea?.provider_name && (
-              <span className="px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm uppercase">
-                {item.idea.provider_name}
+          <div className="flex flex-col gap-gutter-xs flex-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-gutter-xs">
+              <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
+                {String(stepNumber).padStart(2, "0")}
               </span>
-            )}
-            {isOverflowing && (
-              <span className="px-gutter-sm py-gutter-xs rounded-sm bg-status-busy-container text-on-status-busy-container font-mono text-mono-sm">
-                OVER TIME LIMIT
+              <span
+                className={`px-gutter-sm py-0.5 rounded-sm font-mono text-[10px] uppercase ${
+                  item.idea_id
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "bg-surface-container text-on-surface-variant"
+                }`}
+              >
+                {item.idea?.provider_name || (item.idea_id ? "BRAINSTORM" : "TASK")}
               </span>
+              {isDone && item.completed_by_name && (
+                <span className="inline-flex items-center gap-1 px-gutter-sm py-0.5 rounded-sm bg-status-open-container text-on-status-open-container font-mono text-[10px]">
+                  <Check size={10} aria-hidden="true" />
+                  {item.completed_by_name}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-gutter-xs min-w-0">
+              <h3
+                className={`font-title text-title-sm break-words ${
+                  isDone ? "line-through text-on-surface-variant" : "text-on-surface"
+                }`}
+              >
+                {title}
+              </h3>
+              {safeIdeaUrl && (
+                <a
+                  href={safeIdeaUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-on-surface-variant hover:text-primary shrink-0 p-0.5"
+                  title="Open source link"
+                  aria-label={`Open link for ${title}`}
+                >
+                  <ExternalLink size={13} aria-hidden="true" />
+                </a>
+              )}
+            </div>
+
+            {!isEditingNote && item.notes && (
+              <p className="font-body text-body-sm text-on-surface-variant break-words">
+                {item.notes}
+              </p>
             )}
           </div>
-
-          <h3 className="font-title text-title-sm text-on-surface truncate">
-            {item.idea?.title || "Unknown Idea"}
-          </h3>
         </div>
-      </div>
 
-      <div className="flex items-center gap-gutter-sm shrink-0">
-        {canEdit ? (
-          <>
-            <select
-              aria-label={`Duration for ${item.idea?.title || "activity"}`}
-              value={item.duration_mins}
-              onChange={(e) => onUpdateDuration(item.id, Number(e.target.value))}
-              className="rounded border border-outline-variant bg-surface-low px-gutter-sm py-gutter-xs font-mono text-mono-sm text-on-surface cursor-pointer"
+        {canEdit && (
+          <div className="flex items-center gap-gutter-xs shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (isEditingNote) {
+                  onCancelEditNote();
+                } else {
+                  setNoteDraft(item.notes || "");
+                  onStartEditNote();
+                }
+              }}
+              className={`btn-press p-gutter-xs rounded ${
+                isEditingNote
+                  ? "bg-secondary-container text-on-secondary-container"
+                  : "text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
+              }`}
+              title={item.notes ? "Edit note" : "Add note"}
+              aria-label={item.notes ? "Edit note" : "Add note"}
             >
-              <option value={15}>15 mins</option>
-              <option value={30}>30 mins</option>
-              <option value={45}>45 mins</option>
-              <option value={60}>1 hour</option>
-              <option value={90}>1.5 hours</option>
-              <option value={120}>2 hours</option>
-              <option value={180}>3 hours</option>
-            </select>
+              <StickyNote size={15} aria-hidden="true" />
+            </button>
 
             <button
               type="button"
               onClick={() => onRemove(item.id)}
               className="btn-press p-gutter-xs rounded text-on-surface-variant hover:text-status-busy hover:bg-status-busy-container"
-              title="Remove from agenda"
-              aria-label="Remove from agenda"
+              title="Remove from checklist"
+              aria-label="Remove from checklist"
             >
-              <Trash2 size={16} aria-hidden="true" />
+              <Trash2 size={15} aria-hidden="true" />
             </button>
-          </>
-        ) : (
-          <span className="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant">
-            {formatDurationBadge(item.duration_mins)}
-          </span>
+          </div>
         )}
       </div>
+
+      {canEdit && isEditingNote && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            onSaveNote(item.id, noteDraft);
+          }}
+          className="pl-8 flex flex-wrap items-center gap-gutter-xs"
+        >
+          <input
+            type="text"
+            autoFocus
+            maxLength={240}
+            placeholder="Add details, links, or reminders..."
+            value={noteDraft}
+            onChange={(e) => setNoteDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") onCancelEditNote();
+            }}
+            className="flex-1 min-w-[180px] rounded border border-outline-variant bg-surface-low px-gutter-sm py-1 font-body text-body-sm text-on-surface"
+          />
+          <button
+            type="submit"
+            className="btn-press px-gutter-sm py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:opacity-90"
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            onClick={onCancelEditNote}
+            className="btn-press px-gutter-sm py-1 rounded bg-surface-lowest border border-outline-variant font-label text-label-sm text-on-surface-variant hover:bg-surface-low"
+          >
+            Cancel
+          </button>
+        </form>
+      )}
     </article>
   );
 }

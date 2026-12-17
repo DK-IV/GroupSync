@@ -482,8 +482,8 @@ export default function BrainstormModule({
       toast({
         variant: "success",
         code: "AGENDA UPDATED",
-        title: `Added ${toInsert.length} idea(s) to Agenda`,
-        description: "Open the Agenda tab to reorder blocks and set durations.",
+        title: `Added ${toInsert.length} idea(s) to Checklist`,
+        description: "Open the Agenda tab to reorder items, add notes, and check them off.",
       });
     } catch (err: unknown) {
       toast({
@@ -967,8 +967,8 @@ function IdeaCard({
       toast({
         variant: "success",
         code: "ADDED",
-        title: "Added to Agenda",
-        description: `"${idea.title}" was appended to the timeline.`,
+        title: "Added to Checklist",
+        description: `"${idea.title}" was added to the agenda checklist.`,
       });
     }
   };

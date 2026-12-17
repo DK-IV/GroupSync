@@ -1980,10 +1980,10 @@ export default function CommunalCalendar({
       <div className="flex items-center justify-between gap-gutter-sm">
         <div>
           <span className="font-label text-label-sm text-on-surface-variant">
-            BEST TIME CALCULATOR
+            BEST TIME SUMMARY
           </span>
           <h2 className="font-headline text-headline-md text-on-surface">
-            Optimal Equilibrium
+            Optimal Date
           </h2>
         </div>
         <span className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm tabular-nums">

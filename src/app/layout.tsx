@@ -26,7 +26,7 @@ const splineMono = Spline_Sans_Mono({
 export const metadata: Metadata = {
   title: "GroupSync — Collaborative Scheduling Terminal",
   description:
-    "A high-contrast collaborative scheduling workspace for availability aggregation, ranked brainstorming, and timeline building.",
+    "A high-contrast collaborative scheduling workspace for availability aggregation, ranked brainstorming, and live agenda checklists.",
 };
 
 export default function RootLayout({

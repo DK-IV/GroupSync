@@ -49,16 +49,16 @@ const FEATURES = [
     badge: "RANKED CHOICE · BORDA CONSENSUS",
   },
   {
-    kicker: "MODULE 03 · SCHEDULE EXECUTION",
-    title: "Drag-and-Drop Smart Agenda Builder",
+    kicker: "MODULE 03 · AGENDA CHECKLIST",
+    title: "Shared Meeting & Event Checklist",
     description:
-      "Pull top-ranked pitches straight into a sequential run of show. Reorder blocks via drag-and-drop, assign durations, and monitor time-window boundaries live.",
+      "Pull top-ranked brainstorm picks or quick-add tasks into a finalized agenda checklist. Reorder items via drag-and-drop and check them off live with your group.",
     image: "/showcase/agenda.png",
-    alt: "Smart Agenda Timeline",
+    alt: "GroupSync Agenda Checklist",
     width: 1024,
     height: 460,
     icon: Zap,
-    badge: "DND-KIT TIMELINE · OVERFLOW ALERTS",
+    badge: "BRAINSTORM SYNC · LIVE CHECKLIST",
   },
 ];
 

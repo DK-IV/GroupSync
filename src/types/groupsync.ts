@@ -58,7 +58,12 @@ export type IdeaVote = {
 export type AgendaItem = {
   id: string;
   event_id: string;
-  idea_id: string;
+  idea_id: string | null;
+  custom_title?: string | null;
+  notes?: string | null;
+  is_completed?: boolean;
+  completed_at?: string | null;
+  completed_by_name?: string | null;
   duration_mins: number;
   order_index: number;
   idea: {
