@@ -4,12 +4,12 @@ import {
   Users,
   Zap,
   Link as LinkIcon,
-  ArrowRight,
   ShieldCheck,
 } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { BackButton } from "@/components/BackButton";
+import { LandingHeaderActions, LandingHeroCta } from "@/components/LandingAuthActions";
 
 const FEATURES = [
   {
@@ -28,17 +28,17 @@ const FEATURES = [
     kicker: "MODULE 01 · GROUPSYNC CALENDAR",
     title: "Availability Aggregation & Best Time Engine",
     description:
-      "Sync busy blocks from Google Calendar with event titles stripped by default, paint Open or Negotiable time windows, and surface the top 3 optimal equilibrium slots.",
+      "Sync busy blocks from Google Calendar, Apple iCloud, or .ics feeds with event titles stripped by default, paint Open or Negotiable time windows, and surface the top 3 optimal equilibrium slots.",
     image: "/showcase/calendar-v2.png",
     alt: "Communal Availability Calendar",
     width: 1024,
     height: 574,
     icon: Calendar,
-    badge: "PRIVACY BY DEFAULT · LIVE SYNC",
+    badge: "GOOGLE · APPLE ICLOUD · .ICS SYNC",
   },
   {
     kicker: "MODULE 02 · IDEA & MEDIA EXCHANGE",
-    title: "Short-Form Video Unfurling & Ranked Voting",
+    title: "Suggestion Board",
     description:
       "Paste YouTube, TikTok, and Instagram links alongside text ideas. Participants rank their top choices and vote/runoff scoring establishes group consensus.",
     image: "/showcase/brainstorm-v2.png",
@@ -85,21 +85,7 @@ export default function Home() {
             </div>
           </div>
 
-          <div className="flex items-center gap-gutter-sm">
-            <Link
-              href="/login"
-              className="px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low transition-colors duration-state-change"
-            >
-              Host Sign In
-            </Link>
-            <Link
-              href="/login"
-              className="inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change"
-            >
-              <span>Launch Workspace</span>
-              <ArrowRight size={15} aria-hidden="true" />
-            </Link>
-          </div>
+          <LandingHeaderActions />
         </div>
       </header>
 
@@ -122,19 +108,13 @@ export default function Home() {
             </h1>
 
             <p className="font-body text-body-md text-on-surface-variant max-w-2xl leading-relaxed">
-              Treat group time as a shared resource. Aggregate Google Calendar availability with
+              Treat group time as a shared resource. Aggregate Google and Apple Calendar availability with
               privacy by default, rank short-form video pitches with preferential voting, and lock
               the optimal agenda in one structured workspace.
             </p>
 
             <div className="flex flex-wrap items-center gap-gutter-md">
-              <Link
-                href="/login"
-                className="inline-flex items-center gap-gutter-sm px-gutter-xl py-gutter-md rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 transition-opacity duration-state-change"
-              >
-                <span>Create New Session</span>
-                <ArrowRight size={16} aria-hidden="true" />
-              </Link>
+              <LandingHeroCta />
               <div className="inline-flex items-center gap-gutter-xs text-body-sm text-on-surface-variant">
                 <ShieldCheck size={16} className="text-status-open" aria-hidden="true" />
                 <span>Calendar titles stripped automatically on import</span>
@@ -188,7 +168,7 @@ export default function Home() {
                   <div>
                     <div className="font-title text-title-sm text-on-surface">Definite Busy</div>
                     <div className="font-body text-body-sm text-on-surface-variant">
-                      Default for imported Google events
+                      Default for imported calendar events
                     </div>
                   </div>
                 </div>

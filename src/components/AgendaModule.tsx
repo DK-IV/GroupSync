@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useMemo } from "react";
 import { supabase } from "@/utils/supabase";
 import { sanitizeHttpUrl } from "@/utils/urlSafety";
+import { buildIcsEvent, downloadIcsFile } from "@/utils/icsCalendar";
 import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -39,12 +40,14 @@ import {
   StickyNote,
   ExternalLink,
   AlertCircle,
+  CalendarPlus,
 } from "lucide-react";
 
 type FilterMode = "all" | "remaining" | "done";
 
 export default function AgendaModule({
   eventId,
+  eventTitle,
   startDate,
   endDate,
   canEdit = true,
@@ -53,6 +56,7 @@ export default function AgendaModule({
   onFinalizeToggle,
 }: {
   eventId: string;
+  eventTitle?: string;
   startDate?: string;
   endDate?: string;
   canEdit?: boolean;
@@ -82,8 +86,10 @@ export default function AgendaModule({
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [clearingLoading, setClearingLoading] = useState(false);
 
-  // Optional target date synced to event
+  // Optional target date & time synced to event
   const [dateStr, setDateStr] = useState("");
+  const [agendaStartTime, setAgendaStartTime] = useState<string | null>(null);
+  const [agendaEndTime, setAgendaEndTime] = useState<string | null>(null);
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
@@ -94,12 +100,14 @@ export default function AgendaModule({
     try {
       const { data: evData } = await supabase
         .from("events")
-        .select("agenda_date")
+        .select("agenda_date, agenda_start_time, agenda_end_time")
         .eq("id", eventId)
         .maybeSingle();
 
       if (evData) {
         setDateStr(evData.agenda_date || startDate || "");
+        setAgendaStartTime(evData.agenda_start_time || null);
+        setAgendaEndTime(evData.agenda_end_time || null);
       }
 
       const [agendaRes, ideasRes] = await Promise.all([
@@ -645,6 +653,36 @@ export default function AgendaModule({
     return allIdeas.filter((idea) => !scheduledIds.has(idea.id));
   }, [allIdeas, items]);
 
+  const handleExportAgendaIcs = () => {
+    const targetDate =
+      dateStr || startDate || new Date().toISOString().slice(0, 10);
+    const checklistLines = items.map((it, idx) => {
+      const title = it.custom_title || it.idea?.title || "Agenda Item";
+      const status = it.is_completed ? "[x]" : "[ ]";
+      const note = it.notes ? ` — ${it.notes}` : "";
+      return `${idx + 1}. ${status} ${title}${note}`;
+    });
+    const description =
+      checklistLines.length > 0
+        ? `Agenda Checklist:\n${checklistLines.join("\n")}`
+        : "GroupSync Event";
+
+    const ics = buildIcsEvent({
+      uid: `agenda-${eventId}`,
+      title: eventTitle || "GroupSync Event",
+      description,
+      startDate: targetDate,
+      startTime: agendaStartTime,
+      endTime: agendaEndTime,
+      url: typeof window !== "undefined" ? window.location.href : undefined,
+    });
+    const slug = (eventTitle || "groupsync-agenda")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    downloadIcsFile(`${slug || "groupsync-agenda"}.ics`, ics);
+  };
+
   if (loading) {
     return <AgendaContentSkeleton />;
   }
@@ -681,35 +719,47 @@ export default function AgendaModule({
               </h2>
             </div>
 
-            {canEdit ? (
-              <div className="flex flex-wrap items-center gap-gutter-sm">
-                {items.length > 0 && (
+            <div className="flex flex-wrap items-center gap-gutter-sm">
+              <button
+                type="button"
+                onClick={handleExportAgendaIcs}
+                title="Download .ics file to add this event and checklist to Apple, Google, or Outlook Calendar"
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-surface-lowest text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-low"
+              >
+                <CalendarPlus size={14} aria-hidden="true" />
+                <span>Add to Calendar (.ics)</span>
+              </button>
+
+              {canEdit ? (
+                <>
+                  {items.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setClearConfirmOpen(true)}
+                      className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-surface-lowest text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-low"
+                    >
+                      <RotateCcw size={14} aria-hidden="true" />
+                      <span>Clear Checklist</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    onClick={() => setClearConfirmOpen(true)}
-                    className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded bg-surface-lowest text-on-surface border border-outline-variant font-label text-label-lg hover:bg-surface-low"
+                    disabled={autoGenerating}
+                    onClick={handleAutoGenerateTop3}
+                    className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
                   >
-                    <RotateCcw size={14} aria-hidden="true" />
-                    <span>Clear Checklist</span>
+                    <Sparkles size={15} aria-hidden="true" />
+                    <span>{autoGenerating ? "Pulling Picks..." : "Pull Top 3 from Brainstorm"}</span>
                   </button>
-                )}
-
-                <button
-                  type="button"
-                  disabled={autoGenerating}
-                  onClick={handleAutoGenerateTop3}
-                  className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
-                >
-                  <Sparkles size={15} aria-hidden="true" />
-                  <span>{autoGenerating ? "Pulling Picks..." : "Pull Top 3 from Brainstorm"}</span>
-                </button>
-              </div>
-            ) : (
-              <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm">
-                <Lock size={12} aria-hidden="true" />
-                LOCKED · LIVE CHECKOFF ACTIVE
-              </span>
-            )}
+                </>
+              ) : (
+                <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm">
+                  <Lock size={12} aria-hidden="true" />
+                  LOCKED · LIVE CHECKOFF ACTIVE
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="pt-gutter-sm border-t border-outline-variant flex flex-wrap items-center justify-between gap-gutter-md">

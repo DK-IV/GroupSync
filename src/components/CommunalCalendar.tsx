@@ -15,13 +15,17 @@ import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { CalendarContentSkeleton } from "@/components/TerminalSkeletons";
 import {
   GoogleCalendarSideView,
+  type CalendarSideSource,
   type GoogleCalendarItem,
   type GoogleCalendarMeta,
 } from "@/components/GoogleCalendarSideView";
+import { AppleCalendarModal } from "@/components/AppleCalendarModal";
+import { buildIcsEvent, downloadIcsFile, parseIcsEvents } from "@/utils/icsCalendar";
 import type { BlockStatus, PermissionLevel } from "@/types/groupsync";
 import {
   Calendar,
   Columns2,
+  Download,
   RefreshCw,
   X,
   Clock,
@@ -129,6 +133,7 @@ type GoogleCalendarEvent = {
 
 export default function CommunalCalendar({
   eventId,
+  eventTitle,
   participantId,
   participantName,
   startDate,
@@ -140,6 +145,7 @@ export default function CommunalCalendar({
   onPermissionModeChange,
 }: {
   eventId: string;
+  eventTitle?: string;
   participantId: string;
   participantName?: string;
   startDate?: string;
@@ -273,9 +279,13 @@ export default function CommunalCalendar({
   const ghostRef = useRef<HTMLDivElement | null>(null);
   const dragState = useRef({ isDragging: false, startY: 0, currentY: 0, date: "" });
 
-  // Side-by-Side Google Calendar View state
+  // Side-by-Side Private Calendar View state (Google, iCloud CalDAV, .ics)
   const [isGoogleLinked, setIsGoogleLinked] = useState(false);
   const [showGoogleSplit, setShowGoogleSplit] = useState(false);
+  const [sideSource, setSideSource] = useState<CalendarSideSource>("google");
+  const [appleModalOpen, setAppleModalOpen] = useState(false);
+  const [syncingSideBusy, setSyncingSideBusy] = useState(false);
+
   const [gcalCalendars, setGcalCalendars] = useState<GoogleCalendarMeta[]>([]);
   const [gcalCalendarsLoaded, setGcalCalendarsLoaded] = useState(false);
   const [selectedCalendarIds, setSelectedCalendarIds] = useState<string[]>([]);
@@ -283,6 +293,26 @@ export default function CommunalCalendar({
   const [gcalViewLoading, setGcalViewLoading] = useState(false);
   const [gcalViewNeedsReconnect, setGcalViewNeedsReconnect] = useState(false);
   const [gcalViewError, setGcalViewError] = useState<string | null>(null);
+
+  // iCloud CalDAV state (kept strictly in memory for this session)
+  const [icloudCreds, setIcloudCreds] = useState<{
+    appleId: string;
+    appPassword: string;
+  } | null>(null);
+  const [icloudCalendars, setIcloudCalendars] = useState<GoogleCalendarMeta[]>([]);
+  const [selectedIcloudIds, setSelectedIcloudIds] = useState<string[]>([]);
+  const [icloudEvents, setIcloudEvents] = useState<GoogleCalendarItem[]>([]);
+  const [icloudLoading, setIcloudLoading] = useState(false);
+  const [icloudError, setIcloudError] = useState<string | null>(null);
+
+  // Universal .ics / webcal state
+  const [icsSourceType, setIcsSourceType] = useState<"file" | "url" | null>(null);
+  const [icsRawText, setIcsRawText] = useState<string | null>(null);
+  const [icsFeedUrl, setIcsFeedUrl] = useState<string | null>(null);
+  const [icsCalendarName, setIcsCalendarName] = useState("Subscribed Calendar");
+  const [icsEvents, setIcsEvents] = useState<GoogleCalendarItem[]>([]);
+  const [icsLoading, setIcsLoading] = useState(false);
+  const [icsError, setIcsError] = useState<string | null>(null);
 
   // Agenda Sync State
   const [agendaDate, setAgendaDate] = useState<string | null>(null);
@@ -314,6 +344,9 @@ export default function CommunalCalendar({
             Boolean(session?.provider_token))
       );
       setIsGoogleLinked(linked);
+      if (!linked) {
+        setSideSource((prev) => (prev === "google" ? "ics" : prev));
+      }
       if (linked && typeof window !== "undefined") {
         if (window.localStorage.getItem(GCAL_SPLIT_PREF_KEY) === "true") {
           setShowGoogleSplit(true);
@@ -347,7 +380,7 @@ export default function CommunalCalendar({
     };
   }, []);
 
-  const toggleGoogleSplitView = useCallback(() => {
+  const toggleGoogleSplitView = () => {
     setShowGoogleSplit((prev) => {
       const next = !prev;
       if (typeof window !== "undefined") {
@@ -355,7 +388,7 @@ export default function CommunalCalendar({
       }
       return next;
     });
-  }, []);
+  };
 
   const persistSelectedCalendars = useCallback((ids: string[]) => {
     if (typeof window !== "undefined") {
@@ -619,28 +652,327 @@ export default function CommunalCalendar({
     }
   }, [days, gcalCalendars, gcalCalendarsLoaded, selectedCalendarIds]);
 
+  const browserTimeZone = useSyncExternalStore(
+    emptySubscribe,
+    () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    () => "UTC"
+  );
+
+  const weekRangeIso = useMemo(() => {
+    const fetchStart = new Date(days[0]);
+    fetchStart.setHours(0, 0, 0, 0);
+    const fetchEnd = new Date(days[days.length - 1]);
+    fetchEnd.setHours(23, 59, 59, 999);
+    return {
+      startIso: fetchStart.toISOString(),
+      endIso: fetchEnd.toISOString(),
+    };
+  }, [days]);
+
+  const handleToggleIcloudCalendar = (calendarId: string) => {
+    setSelectedIcloudIds((prev) =>
+      prev.includes(calendarId)
+        ? prev.filter((id) => id !== calendarId)
+        : [...prev, calendarId]
+    );
+  };
+
+  const handleSelectAllIcloudCalendars = () => {
+    setSelectedIcloudIds(icloudCalendars.map((c) => c.id));
+  };
+
+  const handleSelectPrimaryIcloudOnly = () => {
+    const primaryCal = icloudCalendars.find((c) => c.primary) || icloudCalendars[0];
+    setSelectedIcloudIds(primaryCal ? [primaryCal.id] : []);
+  };
+
+  const fetchIcloudEventsForWeek = async (
+    creds: { appleId: string; appPassword: string },
+    cals: GoogleCalendarMeta[]
+  ) => {
+    if (cals.length === 0) {
+      setIcloudEvents([]);
+      return;
+    }
+    setIcloudLoading(true);
+    setIcloudError(null);
+    try {
+      const res = await fetch("/api/calendar/icloud", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "events",
+          appleId: creds.appleId,
+          appPassword: creds.appPassword,
+          calendars: cals,
+          startIso: weekRangeIso.startIso,
+          endIso: weekRangeIso.endIso,
+          timeZone: browserTimeZone,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setIcloudError(data?.error || "Could not refresh iCloud events.");
+        return;
+      }
+      setIcloudEvents(Array.isArray(data.events) ? data.events : []);
+    } catch {
+      setIcloudError("Network error while loading iCloud calendar events.");
+    } finally {
+      setIcloudLoading(false);
+    }
+  };
+
+  const handleConnectIcloud = async (appleId: string, appPassword: string) => {
+    setIcloudLoading(true);
+    setIcloudError(null);
+    try {
+      const res = await fetch("/api/calendar/icloud", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "connect",
+          appleId,
+          appPassword,
+          startIso: weekRangeIso.startIso,
+          endIso: weekRangeIso.endIso,
+          timeZone: browserTimeZone,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setIcloudError(data?.error || "Unable to connect to iCloud CalDAV.");
+        return;
+      }
+      const cals: GoogleCalendarMeta[] = Array.isArray(data.calendars) ? data.calendars : [];
+      const evs: GoogleCalendarItem[] = Array.isArray(data.events) ? data.events : [];
+      setIcloudCreds({ appleId, appPassword });
+      setIcloudCalendars(cals);
+      setSelectedIcloudIds(cals.map((c) => c.id));
+      setIcloudEvents(evs);
+      toast({
+        variant: "success",
+        code: "ICLOUD CONNECTED",
+        title: `Loaded ${cals.length} iCloud calendar(s)`,
+        description: "Toggle calendars above or click any event to mark availability.",
+      });
+    } catch {
+      setIcloudError("Network error while connecting to iCloud CalDAV.");
+    } finally {
+      setIcloudLoading(false);
+    }
+  };
+
+  const handleDisconnectIcloud = () => {
+    setIcloudCreds(null);
+    setIcloudCalendars([]);
+    setSelectedIcloudIds([]);
+    setIcloudEvents([]);
+    setIcloudError(null);
+  };
+
+  const handleLoadIcsUrl = async (feedUrl: string) => {
+    setIcsLoading(true);
+    setIcsError(null);
+    try {
+      const res = await fetch("/api/calendar/ics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: feedUrl,
+          startIso: weekRangeIso.startIso,
+          endIso: weekRangeIso.endIso,
+          timeZone: browserTimeZone,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setIcsError(data?.error || "Unable to fetch that calendar URL.");
+        return;
+      }
+      setIcsSourceType("url");
+      setIcsFeedUrl(feedUrl);
+      setIcsRawText(null);
+      setIcsCalendarName(data.calendarName || "Subscribed Calendar");
+      setIcsEvents(Array.isArray(data.events) ? data.events : []);
+    } catch {
+      setIcsError("Network error while loading the calendar feed.");
+    } finally {
+      setIcsLoading(false);
+    }
+  };
+
+  const handleLoadIcsFile = async (file: File) => {
+    setIcsLoading(true);
+    setIcsError(null);
+    try {
+      const text = await file.text();
+      if (!text.includes("BEGIN:VCALENDAR")) {
+        setIcsError("That file does not look like a valid .ics calendar export.");
+        return;
+      }
+      const parsed = parseIcsEvents(text, {
+        rangeStartIso: weekRangeIso.startIso,
+        rangeEndIso: weekRangeIso.endIso,
+        fallbackTimeZone: browserTimeZone,
+        calendarId: "ics-file",
+        calendarName: file.name.replace(/\.ics$/i, ""),
+      });
+      setIcsSourceType("file");
+      setIcsRawText(text);
+      setIcsFeedUrl(null);
+      setIcsCalendarName(parsed.calendarName || file.name);
+      setIcsEvents(parsed.events);
+    } catch {
+      setIcsError("Could not parse that .ics file.");
+    } finally {
+      setIcsLoading(false);
+    }
+  };
+
+  const handleClearIcs = () => {
+    setIcsSourceType(null);
+    setIcsRawText(null);
+    setIcsFeedUrl(null);
+    setIcsCalendarName("Subscribed Calendar");
+    setIcsEvents([]);
+    setIcsError(null);
+  };
+
+  const displayedIcsEvents = useMemo(() => {
+    if (icsSourceType === "file" && icsRawText) {
+      return parseIcsEvents(icsRawText, {
+        rangeStartIso: weekRangeIso.startIso,
+        rangeEndIso: weekRangeIso.endIso,
+        fallbackTimeZone: browserTimeZone,
+        calendarId: "ics-file",
+        calendarName: icsCalendarName,
+      }).events;
+    }
+    return icsEvents;
+  }, [icsSourceType, icsRawText, weekRangeIso, browserTimeZone, icsCalendarName, icsEvents]);
+
+  // Re-fetch iCloud or .ics URL when the user navigates between weeks
   useEffect(() => {
-    if (!showGoogleSplit || !isGoogleLinked || gcalCalendarsLoaded) return;
+    if (!showGoogleSplit) return;
+    let cancelled = false;
+
+    if (sideSource === "icloud" && icloudCreds && icloudCalendars.length > 0) {
+      const creds = icloudCreds;
+      const cals = icloudCalendars;
+      void (async () => {
+        setIcloudLoading(true);
+        setIcloudError(null);
+        try {
+          const res = await fetch("/api/calendar/icloud", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "events",
+              appleId: creds.appleId,
+              appPassword: creds.appPassword,
+              calendars: cals,
+              startIso: weekRangeIso.startIso,
+              endIso: weekRangeIso.endIso,
+              timeZone: browserTimeZone,
+            }),
+          });
+          const data = await res.json();
+          if (cancelled) return;
+          if (!res.ok) {
+            setIcloudError(data?.error || "Could not refresh iCloud events.");
+            return;
+          }
+          setIcloudEvents(Array.isArray(data.events) ? data.events : []);
+        } catch {
+          if (!cancelled) {
+            setIcloudError("Network error while loading iCloud calendar events.");
+          }
+        } finally {
+          if (!cancelled) setIcloudLoading(false);
+        }
+      })();
+    } else if (sideSource === "ics" && icsSourceType === "url" && icsFeedUrl) {
+      const url = icsFeedUrl;
+      void (async () => {
+        setIcsLoading(true);
+        setIcsError(null);
+        try {
+          const res = await fetch("/api/calendar/ics", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              url,
+              startIso: weekRangeIso.startIso,
+              endIso: weekRangeIso.endIso,
+              timeZone: browserTimeZone,
+            }),
+          });
+          const data = await res.json();
+          if (cancelled) return;
+          if (!res.ok) {
+            setIcsError(data?.error || "Unable to fetch that calendar URL.");
+            return;
+          }
+          setIcsCalendarName(data.calendarName || "Subscribed Calendar");
+          setIcsEvents(Array.isArray(data.events) ? data.events : []);
+        } catch {
+          if (!cancelled) {
+            setIcsError("Network error while loading the calendar feed.");
+          }
+        } finally {
+          if (!cancelled) setIcsLoading(false);
+        }
+      })();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    weekRangeIso,
+    showGoogleSplit,
+    sideSource,
+    icloudCreds,
+    icloudCalendars,
+    icsSourceType,
+    icsFeedUrl,
+    browserTimeZone,
+  ]);
+
+  useEffect(() => {
+    if (!showGoogleSplit || sideSource !== "google" || !isGoogleLinked || gcalCalendarsLoaded) {
+      return;
+    }
     void Promise.resolve().then(() => fetchGoogleCalendarList());
-  }, [showGoogleSplit, isGoogleLinked, gcalCalendarsLoaded, fetchGoogleCalendarList]);
+  }, [showGoogleSplit, sideSource, isGoogleLinked, gcalCalendarsLoaded, fetchGoogleCalendarList]);
 
   useEffect(() => {
-    if (!showGoogleSplit || !isGoogleLinked || !gcalCalendarsLoaded) return;
+    if (!showGoogleSplit || sideSource !== "google" || !isGoogleLinked || !gcalCalendarsLoaded) {
+      return;
+    }
     void Promise.resolve().then(() => fetchGoogleSideViewEvents());
-  }, [showGoogleSplit, isGoogleLinked, gcalCalendarsLoaded, fetchGoogleSideViewEvents]);
+  }, [showGoogleSplit, sideSource, isGoogleLinked, gcalCalendarsLoaded, fetchGoogleSideViewEvents]);
 
-  const handleRefreshGoogleSideView = useCallback(async () => {
+  const handleRefreshSideView = async () => {
+    if (sideSource === "icloud") {
+      if (icloudCreds && icloudCalendars.length > 0) {
+        await fetchIcloudEventsForWeek(icloudCreds, icloudCalendars);
+      }
+      return;
+    }
+    if (sideSource === "ics") {
+      if (icsSourceType === "url" && icsFeedUrl) {
+        await handleLoadIcsUrl(icsFeedUrl);
+      }
+      return;
+    }
     if (!gcalCalendarsLoaded || gcalViewNeedsReconnect) {
       await fetchGoogleCalendarList();
       return;
     }
     await fetchGoogleSideViewEvents();
-  }, [
-    gcalCalendarsLoaded,
-    gcalViewNeedsReconnect,
-    fetchGoogleCalendarList,
-    fetchGoogleSideViewEvents,
-  ]);
+  };
 
   useEffect(() => {
     if (showGoogleSplit && !gcalViewLoading && gcalGridRef.current && gridRef.current) {
@@ -1419,6 +1751,103 @@ export default function CommunalCalendar({
     });
   };
 
+  const importBusyBlocksFromItems = async (
+    items: GoogleCalendarItem[],
+    sourcePrefix: "gcal" | "icloud" | "ics",
+    sourceLabel: string,
+    includeTitles: boolean
+  ) => {
+    if (!canEdit) return;
+    const busyItems = items.filter((it) => it.isBusy !== false);
+    const defaultNote = `Busy (${sourceLabel})`;
+    const importedBlocks: RawBlock[] = busyItems
+      .filter((it) => new Date(it.endIso).getTime() > new Date(it.startIso).getTime())
+      .map((it) => ({
+        id: `${sourcePrefix}-${it.id}`,
+        participant_id: participantId,
+        is_local: true,
+        user_name: localUserName,
+        status_color: "red" as BlockStatus,
+        custom_note: includeTitles ? it.summary || defaultNote : defaultNote,
+        start_time: it.startIso,
+        end_time: it.endIso,
+      }));
+
+    if (importedBlocks.length === 0) {
+      toast({
+        variant: "info",
+        code: "ALL CLEAR",
+        title: "No busy conflicts found",
+        description: `No busy ${sourceLabel} events fall inside this timeframe.`,
+      });
+      return;
+    }
+
+    const incomingTimeKeys = new Set(
+      importedBlocks.map(
+        (g) => `${new Date(g.start_time).getTime()}-${new Date(g.end_time).getTime()}`
+      )
+    );
+
+    const preservedLocalBlocks = allBlocks.filter((b) => {
+      if (!b.is_local) return true;
+      if (b.id.startsWith(`${sourcePrefix}-`)) return false;
+      if (b.custom_note === defaultNote) return false;
+      const timeKey = `${new Date(b.start_time).getTime()}-${new Date(b.end_time).getTime()}`;
+      if (b.status_color === "red" && incomingTimeKeys.has(timeKey)) return false;
+      return true;
+    });
+
+    const newBlocks = [...preservedLocalBlocks, ...importedBlocks];
+    setAllBlocks(newBlocks);
+    await handleSaveDatabaseSync(newBlocks);
+    toast({
+      variant: "success",
+      code: `${sourcePrefix.toUpperCase()} SYNCED`,
+      title: `${sourceLabel} imported`,
+      description: `Synced ${importedBlocks.length} busy block(s) to the grid.`,
+    });
+  };
+
+  const filteredIcloudEvents = useMemo(
+    () =>
+      icloudEvents.filter(
+        (ev) => !ev.calendarId || selectedIcloudIds.includes(ev.calendarId)
+      ),
+    [icloudEvents, selectedIcloudIds]
+  );
+
+  const handleSyncVisibleSideBusy = async () => {
+    if (!canEdit || syncingSideBusy) return;
+    setSyncingSideBusy(true);
+    try {
+      if (sideSource === "icloud") {
+        await importBusyBlocksFromItems(
+          filteredIcloudEvents,
+          "icloud",
+          "iCloud Calendar",
+          false
+        );
+      } else if (sideSource === "ics") {
+        await importBusyBlocksFromItems(
+          displayedIcsEvents,
+          "ics",
+          icsCalendarName || "Subscribed Calendar",
+          false
+        );
+      } else {
+        await importBusyBlocksFromItems(
+          gcalViewEvents,
+          "gcal",
+          "Google Calendar",
+          false
+        );
+      }
+    } finally {
+      setSyncingSideBusy(false);
+    }
+  };
+
   // --- Grid Column Renderer ---
   const renderDayColumn = (dateIso: string) => {
     const dayStartMs = new Date(`${dateIso}T00:00:00`).getTime();
@@ -1671,7 +2100,7 @@ export default function CommunalCalendar({
       : "";
 
   const topDayIso = optimalWindows[0]?.dateIso;
-  const isSplitActive = showGoogleSplit && isGoogleLinked;
+  const isSplitActive = showGoogleSplit;
 
   const controlBarNode = (
     <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
@@ -1768,59 +2197,67 @@ export default function CommunalCalendar({
         </div>
       )}
 
-      {(canEdit || isGoogleLinked) && (
-        <div className="flex flex-wrap items-center gap-gutter-xs">
-          {canEdit && (
-            <button
-              type="button"
-              onClick={() =>
-                initModalNew(
-                  defaultModalDate,
-                  defaultStartHour * 60,
-                  (defaultStartHour + 1) * 60
-                )
-              }
-              className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
-            >
-              <Plus size={14} aria-hidden="true" />
-              <span>Add Block</span>
-            </button>
-          )}
+      <div className="flex flex-wrap items-center gap-gutter-xs">
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() =>
+              initModalNew(
+                defaultModalDate,
+                defaultStartHour * 60,
+                (defaultStartHour + 1) * 60
+              )
+            }
+            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
+          >
+            <Plus size={14} aria-hidden="true" />
+            <span>Add Block</span>
+          </button>
+        )}
 
-          {isGoogleLinked && (
-            <button
-              type="button"
-              aria-pressed={showGoogleSplit}
-              onClick={toggleGoogleSplitView}
-              className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border font-label text-label-lg ${
-                showGoogleSplit
-                  ? "bg-secondary-container text-on-secondary-container border-primary"
-                  : "bg-surface-lowest text-on-surface border-outline-variant hover:bg-surface-low"
-              }`}
-              title="Toggle side-by-side Google Calendar reference"
-            >
-              <Columns2 size={14} aria-hidden="true" />
-              <span>Google View</span>
-            </button>
-          )}
+        <button
+          type="button"
+          aria-pressed={showGoogleSplit}
+          onClick={toggleGoogleSplitView}
+          className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border font-label text-label-lg ${
+            showGoogleSplit
+              ? "bg-secondary-container text-on-secondary-container border-primary"
+              : "bg-surface-lowest text-on-surface border-outline-variant hover:bg-surface-low"
+          }`}
+          title="Toggle side-by-side Google, Apple iCloud, or .ics calendar reference"
+        >
+          <Columns2 size={14} aria-hidden="true" />
+          <span>Calendar View</span>
+        </button>
 
-          {canEdit && (
-            <button
-              type="button"
-              disabled={isSyncingGoogle}
-              onClick={handleSyncGoogleCalendarClick}
-              className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
-            >
-              {isSyncingGoogle ? (
-                <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
-              ) : (
-                <Calendar size={14} aria-hidden="true" />
-              )}
-              <span>{isSyncingGoogle ? "Syncing..." : "Sync Google"}</span>
-            </button>
-          )}
-        </div>
-      )}
+        {canEdit && (
+          <button
+            type="button"
+            onClick={() => setAppleModalOpen(true)}
+            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
+            title="Import Apple iCloud, webcal:// URL, or .ics file"
+          >
+            <Calendar size={14} aria-hidden="true" />
+            <span>Apple / .ics</span>
+          </button>
+        )}
+
+        {canEdit && (
+          <button
+            type="button"
+            disabled={isSyncingGoogle}
+            onClick={handleSyncGoogleCalendarClick}
+            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
+          >
+            {isSyncingGoogle ? (
+              <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
+            ) : (
+              <Calendar size={14} aria-hidden="true" />
+            )}
+            <span>{isSyncingGoogle ? "Syncing..." : "Sync Google"}</span>
+          </button>
+        )}
+      </div>
     </div>
   );
 
@@ -1986,9 +2423,51 @@ export default function CommunalCalendar({
             Optimal Date
           </h2>
         </div>
-        <span className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm tabular-nums">
-          TOP 3
-        </span>
+        <div className="flex items-center gap-gutter-xs">
+          {(agendaDate || optimalWindows[0]?.dateIso || startDate) && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetDate =
+                  agendaDate || optimalWindows[0]?.dateIso || startDate || todayIso;
+                const startT =
+                  agendaDate && agendaStart
+                    ? agendaStart
+                    : optimalWindows[0]
+                    ? `${String(optimalWindows[0].hour).padStart(2, "0")}:00:00`
+                    : null;
+                const endT =
+                  agendaDate && agendaEnd
+                    ? agendaEnd
+                    : optimalWindows[0]
+                    ? `${String(Math.min(23, optimalWindows[0].hour + 1)).padStart(2, "0")}:00:00`
+                    : null;
+                const ics = buildIcsEvent({
+                  uid: `${eventId}-${targetDate}`,
+                  title: eventTitle || "GroupSync Session",
+                  description: `GroupSync planning session (${targetDate})`,
+                  startDate: targetDate,
+                  startTime: startT,
+                  endTime: endT,
+                  url: typeof window !== "undefined" ? window.location.href : undefined,
+                });
+                const slug = (eventTitle || "groupsync-event")
+                  .toLowerCase()
+                  .replace(/[^a-z0-9]+/g, "-")
+                  .replace(/^-|-$/g, "");
+                downloadIcsFile(`${slug || "groupsync-event"}.ics`, ics);
+              }}
+              title="Download .ics file to add to Apple, Google, or Outlook Calendar"
+              className="btn-press inline-flex items-center gap-1 px-gutter-sm py-gutter-xs rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface hover:bg-surface-low"
+            >
+              <Download size={12} aria-hidden="true" />
+              <span>Export .ics</span>
+            </button>
+          )}
+          <span className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-sm bg-secondary-container text-on-secondary-container font-mono text-mono-sm tabular-nums">
+            TOP 3
+          </span>
+        </div>
       </div>
 
       <div className="flex flex-col gap-gutter-sm">
@@ -2124,28 +2603,87 @@ export default function CommunalCalendar({
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-gutter-lg items-start">
             {communalGridNode}
             <GoogleCalendarSideView
+              activeSource={sideSource}
+              onSourceChange={setSideSource}
               days={days}
               utcOffsetLabel={utcOffsetLabel}
               dateSpanLabel={dateSpanLabel}
               hours={hours}
-              calendars={gcalCalendars}
-              selectedCalendarIds={selectedCalendarIds}
-              onToggleCalendar={handleToggleCalendar}
-              onSelectAllCalendars={handleSelectAllCalendars}
-              onSelectPrimaryOnly={handleSelectPrimaryOnly}
-              events={gcalViewEvents}
-              loading={gcalViewLoading}
-              needsReconnect={gcalViewNeedsReconnect}
-              errorMessage={gcalViewError}
+              calendars={
+                sideSource === "google"
+                  ? gcalCalendars
+                  : sideSource === "icloud"
+                  ? icloudCalendars
+                  : []
+              }
+              selectedCalendarIds={
+                sideSource === "google"
+                  ? selectedCalendarIds
+                  : sideSource === "icloud"
+                  ? selectedIcloudIds
+                  : []
+              }
+              onToggleCalendar={
+                sideSource === "icloud" ? handleToggleIcloudCalendar : handleToggleCalendar
+              }
+              onSelectAllCalendars={
+                sideSource === "icloud"
+                  ? handleSelectAllIcloudCalendars
+                  : handleSelectAllCalendars
+              }
+              onSelectPrimaryOnly={
+                sideSource === "icloud"
+                  ? handleSelectPrimaryIcloudOnly
+                  : handleSelectPrimaryOnly
+              }
+              events={
+                sideSource === "google"
+                  ? gcalViewEvents
+                  : sideSource === "icloud"
+                  ? filteredIcloudEvents
+                  : displayedIcsEvents
+              }
+              loading={
+                sideSource === "google"
+                  ? gcalViewLoading
+                  : sideSource === "icloud"
+                  ? icloudLoading
+                  : icsLoading
+              }
+              needsReconnect={
+                sideSource === "google" && (!isGoogleLinked || gcalViewNeedsReconnect)
+              }
+              errorMessage={
+                sideSource === "google"
+                  ? gcalViewError
+                  : sideSource === "icloud"
+                  ? icloudError
+                  : icsError
+              }
               canEdit={canEdit}
               localBlocks={localOnlyBlocks}
               scrollRef={gcalGridRef}
               onScroll={handleGcalScroll}
-              onRefresh={handleRefreshGoogleSideView}
+              onRefresh={handleRefreshSideView}
               onReconnect={triggerGoogleOAuth}
               reconnectLoading={gcalLinkLoading}
               onClose={toggleGoogleSplitView}
               onQuickMark={handleQuickMarkGoogleEvent}
+              canSyncBusyBlocks={canEdit}
+              onSyncVisibleBusy={handleSyncVisibleSideBusy}
+              syncingBusy={syncingSideBusy}
+              icloudConnected={Boolean(icloudCreds)}
+              icloudConnecting={icloudLoading}
+              icloudEmailLabel={icloudCreds?.appleId}
+              onConnectIcloud={handleConnectIcloud}
+              onDisconnectIcloud={handleDisconnectIcloud}
+              icsConnected={Boolean(icsSourceType)}
+              icsLoading={icsLoading}
+              icsSourceLabel={icsCalendarName}
+              icsFeedUrl={icsFeedUrl || undefined}
+              onLoadIcsUrl={handleLoadIcsUrl}
+              onLoadIcsFile={handleLoadIcsFile}
+              onClearIcs={handleClearIcs}
             />
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-lg items-start">
@@ -2169,6 +2707,41 @@ export default function CommunalCalendar({
           </aside>
         </div>
       )}
+
+      {/* Apple Calendar / .ics Import Modal */}
+      <AppleCalendarModal
+        open={appleModalOpen}
+        onClose={() => setAppleModalOpen(false)}
+        rangeStartIso={weekRangeIso.startIso}
+        rangeEndIso={weekRangeIso.endIso}
+        timeZone={browserTimeZone}
+        onImportBlocks={importBusyBlocksFromItems}
+        onOpenIcsInSideView={(payload) => {
+          setIcsSourceType(payload.sourceType);
+          setIcsRawText(payload.rawText || null);
+          setIcsFeedUrl(payload.feedUrl || null);
+          setIcsCalendarName(payload.calendarName);
+          setIcsEvents(payload.events);
+          setIcsError(null);
+          setSideSource("ics");
+          setShowGoogleSplit(true);
+          if (typeof window !== "undefined") {
+            window.localStorage.setItem(GCAL_SPLIT_PREF_KEY, "true");
+          }
+        }}
+        onOpenIcloudInSideView={(payload) => {
+          setIcloudCreds({ appleId: payload.appleId, appPassword: payload.appPassword });
+          setIcloudCalendars(payload.calendars);
+          setSelectedIcloudIds(payload.selectedIds);
+          setIcloudEvents(payload.events);
+          setIcloudError(null);
+          setSideSource("icloud");
+          setShowGoogleSplit(true);
+          if (typeof window !== "undefined") {
+            window.localStorage.setItem(GCAL_SPLIT_PREF_KEY, "true");
+          }
+        }}
+      />
 
       {/* Block Editor Modal */}
       {isModalOpen && canEdit && (

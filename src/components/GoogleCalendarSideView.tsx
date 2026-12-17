@@ -9,10 +9,14 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Download,
+  KeyRound,
+  Link2,
   Lock,
   MapPin,
   RefreshCw,
   ShieldCheck,
+  Upload,
   X,
 } from "lucide-react";
 
@@ -24,6 +28,8 @@ function sanitizeHexColor(raw?: string): string | undefined {
   const trimmed = raw.trim();
   return /^#[0-9a-fA-F]{3,8}$/.test(trimmed) ? trimmed : undefined;
 }
+
+export type CalendarSideSource = "google" | "icloud" | "ics";
 
 export type GoogleCalendarMeta = {
   id: string;
@@ -43,6 +49,7 @@ export type GoogleCalendarItem = {
   calendarId?: string;
   calendarName?: string;
   calendarColor?: string;
+  isBusy?: boolean;
 };
 
 type LocalBlockRef = {
@@ -61,6 +68,8 @@ type TimedPlacement = {
 };
 
 interface GoogleCalendarSideViewProps {
+  activeSource: CalendarSideSource;
+  onSourceChange: (source: CalendarSideSource) => void;
   days: Date[];
   utcOffsetLabel: string;
   dateSpanLabel: string;
@@ -87,6 +96,23 @@ interface GoogleCalendarSideViewProps {
     status: BlockStatus,
     includeTitle: boolean
   ) => Promise<void> | void;
+  canSyncBusyBlocks?: boolean;
+  onSyncVisibleBusy?: () => void;
+  syncingBusy?: boolean;
+  // iCloud CalDAV
+  icloudConnected: boolean;
+  icloudConnecting: boolean;
+  icloudEmailLabel?: string;
+  onConnectIcloud: (appleId: string, appPassword: string) => Promise<void>;
+  onDisconnectIcloud: () => void;
+  // .ics / webcal
+  icsConnected: boolean;
+  icsLoading: boolean;
+  icsSourceLabel?: string;
+  icsFeedUrl?: string;
+  onLoadIcsUrl: (url: string) => Promise<void>;
+  onLoadIcsFile: (file: File) => Promise<void>;
+  onClearIcs: () => void;
 }
 
 function formatObjToIsoDate(d: Date): string {
@@ -117,7 +143,6 @@ function layoutDayTimedEvents(
 
   if (clipped.length === 0) return [];
 
-  // Partition into connected overlap clusters so non-overlapping events use full width
   const placements: TimedPlacement[] = [];
   let cluster: typeof clipped = [];
   let clusterMaxEnd = -1;
@@ -125,7 +150,12 @@ function layoutDayTimedEvents(
   const flushCluster = () => {
     if (cluster.length === 0) return;
     const laneEndTimes: number[] = [];
-    const assigned: Array<{ item: GoogleCalendarItem; startMins: number; endMins: number; lane: number }> = [];
+    const assigned: Array<{
+      item: GoogleCalendarItem;
+      startMins: number;
+      endMins: number;
+      lane: number;
+    }> = [];
 
     for (const ev of cluster) {
       let assignedLane = laneEndTimes.findIndex((endT) => endT <= ev.startMins);
@@ -174,6 +204,8 @@ const MATCHED_BADGE: Record<BlockStatus, { text: string; cls: string }> = {
 };
 
 export function GoogleCalendarSideView({
+  activeSource,
+  onSourceChange,
   days,
   utcOffsetLabel,
   dateSpanLabel,
@@ -196,6 +228,21 @@ export function GoogleCalendarSideView({
   reconnectLoading,
   onClose,
   onQuickMark,
+  canSyncBusyBlocks = false,
+  onSyncVisibleBusy,
+  syncingBusy = false,
+  icloudConnected,
+  icloudConnecting,
+  icloudEmailLabel,
+  onConnectIcloud,
+  onDisconnectIcloud,
+  icsConnected,
+  icsLoading,
+  icsSourceLabel,
+  icsFeedUrl,
+  onLoadIcsUrl,
+  onLoadIcsFile,
+  onClearIcs,
 }: GoogleCalendarSideViewProps) {
   const [selectedEvent, setSelectedEvent] = useState<GoogleCalendarItem | null>(null);
   const [includeTitle, setIncludeTitle] = useState(false);
@@ -208,6 +255,14 @@ export function GoogleCalendarSideView({
   } | null>(null);
   const pickerTimerRef = useRef<number | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+
+  // Inline iCloud CalDAV connection form state (kept in memory only)
+  const [appleIdInput, setAppleIdInput] = useState("");
+  const [appPasswordInput, setAppPasswordInput] = useState("");
+
+  // Inline .ics / webcal input state
+  const [icsUrlInput, setIcsUrlInput] = useState(icsFeedUrl || "");
+  const icsFileInputRef = useRef<HTMLInputElement>(null);
 
   const isPickerOpen = pickerState === "open";
   const isPickerMounted = pickerState !== "closed";
@@ -303,7 +358,6 @@ export function GoogleCalendarSideView({
     return (item: GoogleCalendarItem): BlockStatus | null => {
       const evStart = new Date(item.startIso).getTime();
       const evEnd = new Date(item.endIso).getTime();
-      // Prefer exact or substantial overlap with a local painted block
       let bestMatch: BlockStatus | null = null;
       for (const b of localBlocks) {
         const bStart = new Date(b.start_time).getTime();
@@ -320,15 +374,8 @@ export function GoogleCalendarSideView({
     };
   }, [localBlocks]);
 
-  const allDayEvents = useMemo(
-    () => events.filter((ev) => ev.isAllDay),
-    [events]
-  );
-
-  const timedEvents = useMemo(
-    () => events.filter((ev) => !ev.isAllDay),
-    [events]
-  );
+  const allDayEvents = useMemo(() => events.filter((ev) => ev.isAllDay), [events]);
+  const timedEvents = useMemo(() => events.filter((ev) => !ev.isAllDay), [events]);
 
   const handleMarkClick = async (status: BlockStatus) => {
     if (!selectedEvent || !canEdit || marking) return;
@@ -341,349 +388,642 @@ export function GoogleCalendarSideView({
     }
   };
 
+  const handleIcloudSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appleIdInput.trim() || !appPasswordInput.trim() || icloudConnecting) return;
+    await onConnectIcloud(appleIdInput.trim(), appPasswordInput.trim());
+    setAppPasswordInput("");
+  };
+
+  const handleIcsUrlSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!icsUrlInput.trim() || icsLoading) return;
+    await onLoadIcsUrl(icsUrlInput.trim());
+  };
+
+  const isSourceConnected =
+    activeSource === "google"
+      ? !needsReconnect
+      : activeSource === "icloud"
+      ? icloudConnected
+      : icsConnected;
+
+  const showCalendarPicker =
+    (activeSource === "google" || activeSource === "icloud") &&
+    calendars.length > 0 &&
+    isSourceConnected;
+
+  const headerTitle =
+    activeSource === "google"
+      ? "My Google Calendar"
+      : activeSource === "icloud"
+      ? icloudEmailLabel
+        ? `iCloud · ${icloudEmailLabel}`
+        : "My iCloud Calendar"
+      : icsSourceLabel || "Subscribed Calendar";
+
+  const sourceLabelUpper =
+    activeSource === "google"
+      ? "GOOGLE"
+      : activeSource === "icloud"
+      ? "ICLOUD"
+      : ".ICS";
+
   return (
     <div className="bg-[#f8faff] dark:bg-[#0a1220] border border-blue-300/80 dark:border-blue-800/60 border-t-2 border-t-blue-500 dark:border-t-blue-400 rounded-md animate-terminal-enter">
       {/* Header matching GroupSync Calendar height & typography */}
-      <div className="px-gutter-lg py-gutter-md border-b border-blue-200/80 dark:border-blue-800/60 rounded-t-md flex flex-wrap items-center justify-between gap-gutter-sm bg-[#edf3ff] dark:bg-[#101c33]">
-        <div className="flex items-center gap-gutter-sm min-w-0">
-          <span className="w-6 h-6 rounded bg-blue-600/15 dark:bg-blue-400/15 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
-            <Calendar size={14} aria-hidden="true" />
-          </span>
-          <h2 className="font-headline text-headline-md text-on-surface truncate">
-            My Google Calendar
-          </h2>
-          <span className="inline-flex items-center gap-1 px-gutter-sm py-0.5 rounded-sm bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 border border-blue-200/80 dark:border-blue-700/50 font-mono text-mono-sm shrink-0">
-            <Lock size={10} aria-hidden="true" />
-            PRIVATE
-          </span>
-          <span className="hidden sm:inline font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase truncate">
-            {dateSpanLabel}
-          </span>
-        </div>
+      <div className="px-gutter-lg py-gutter-md border-b border-blue-200/80 dark:border-blue-800/60 rounded-t-md flex flex-col gap-gutter-sm bg-[#edf3ff] dark:bg-[#101c33]">
+        <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+          <div className="flex items-center gap-gutter-sm min-w-0">
+            <span className="w-6 h-6 rounded bg-blue-600/15 dark:bg-blue-400/15 text-blue-700 dark:text-blue-300 flex items-center justify-center shrink-0">
+              <Calendar size={14} aria-hidden="true" />
+            </span>
+            <h2 className="font-headline text-headline-md text-on-surface truncate">
+              {headerTitle}
+            </h2>
+            <span className="inline-flex items-center gap-1 px-gutter-sm py-0.5 rounded-sm bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 border border-blue-200/80 dark:border-blue-700/50 font-mono text-mono-sm shrink-0">
+              <Lock size={10} aria-hidden="true" />
+              PRIVATE
+            </span>
+            <span className="hidden xl:inline font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase truncate">
+              {dateSpanLabel}
+            </span>
+          </div>
 
-        <div className="flex items-center gap-gutter-xs">
-          {calendars.length > 0 && !needsReconnect && (
-            <button
-              ref={triggerRef}
-              type="button"
-              onClick={togglePicker}
-              aria-expanded={isPickerOpen}
-              aria-haspopup="dialog"
-              title="Choose which Google calendars to preview"
-              className="btn-press inline-flex items-center gap-gutter-xs h-7 px-gutter-sm rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface hover:bg-surface-container"
+          <div className="flex flex-wrap items-center gap-gutter-xs">
+            {/* Source Switcher */}
+            <div
+              role="tablist"
+              aria-label="Private calendar source"
+              className="inline-flex items-center p-0.5 rounded border border-outline-variant bg-surface-lowest"
             >
-              <span className="truncate">
-                Calendars ({selectedCalendarIds.length})
-              </span>
-              <ChevronDown
-                size={13}
-                aria-hidden="true"
-                className={`text-on-surface-variant transition-transform duration-200 ${
-                  isPickerOpen ? "rotate-180" : ""
-                }`}
-              />
-            </button>
-          )}
+              {(
+                [
+                  ["google", "Google"],
+                  ["icloud", "iCloud"],
+                  ["ics", ".ics"],
+                ] as [CalendarSideSource, string][]
+              ).map(([src, label]) => {
+                const selected = activeSource === src;
+                return (
+                  <button
+                    key={src}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => onSourceChange(src)}
+                    className={`btn-press px-gutter-sm py-0.5 rounded-sm font-label text-label-sm ${
+                      selected
+                        ? "bg-primary text-on-primary"
+                        : "text-on-surface-variant hover:text-on-surface"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
 
-          <button
-            type="button"
-            disabled={loading}
-            onClick={onRefresh}
-            aria-label="Refresh Google Calendar view"
-            title="Refresh Google Calendar"
-            className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-50"
-          >
-            <RefreshCw size={14} className={loading ? "animate-spin" : ""} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Google Calendar side view"
-            title="Hide Google Calendar view"
-            className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
-          >
-            <X size={14} aria-hidden="true" />
-          </button>
+            {showCalendarPicker && (
+              <button
+                ref={triggerRef}
+                type="button"
+                onClick={togglePicker}
+                aria-expanded={isPickerOpen}
+                aria-haspopup="dialog"
+                title={`Choose which ${sourceLabelUpper} calendars to preview`}
+                className="btn-press inline-flex items-center gap-gutter-xs h-7 px-gutter-sm rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface hover:bg-surface-container"
+              >
+                <span className="truncate">Calendars ({selectedCalendarIds.length})</span>
+                <ChevronDown
+                  size={13}
+                  aria-hidden="true"
+                  className={`text-on-surface-variant transition-transform duration-200 ${
+                    isPickerOpen ? "rotate-180" : ""
+                  }`}
+                />
+              </button>
+            )}
+
+            {canSyncBusyBlocks && isSourceConnected && events.length > 0 && onSyncVisibleBusy && (
+              <button
+                type="button"
+                disabled={syncingBusy || loading}
+                onClick={onSyncVisibleBusy}
+                title="Import visible busy events onto the GroupSync grid"
+                className="btn-press inline-flex items-center gap-1 h-7 px-gutter-sm rounded bg-primary text-on-primary font-label text-label-sm hover:opacity-90 disabled:opacity-50"
+              >
+                <Download size={12} aria-hidden="true" />
+                <span>{syncingBusy ? "Syncing..." : "Sync Busy"}</span>
+              </button>
+            )}
+
+            {activeSource === "icloud" && icloudConnected && (
+              <button
+                type="button"
+                onClick={onDisconnectIcloud}
+                className="btn-press h-7 px-gutter-sm rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
+              >
+                Disconnect
+              </button>
+            )}
+
+            {activeSource === "ics" && icsConnected && (
+              <button
+                type="button"
+                onClick={onClearIcs}
+                className="btn-press h-7 px-gutter-sm rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
+              >
+                Clear
+              </button>
+            )}
+
+            {isSourceConnected && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={onRefresh}
+                aria-label="Refresh calendar view"
+                title="Refresh calendar"
+                className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-50"
+              >
+                <RefreshCw
+                  size={14}
+                  className={loading ? "animate-spin" : ""}
+                  aria-hidden="true"
+                />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close calendar side view"
+              title="Hide side calendar view"
+              className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </div>
 
       {/* Body */}
       <div className="rounded-b-md overflow-hidden">
-      {needsReconnect ? (
-        <div className="h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
-          <div className="w-11 h-11 rounded-full bg-secondary-container text-on-secondary-container flex items-center justify-center">
-            <Calendar size={20} aria-hidden="true" />
+        {activeSource === "google" && needsReconnect ? (
+          <div className="h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
+            <div className="w-11 h-11 rounded-full bg-secondary-container text-on-secondary-container flex items-center justify-center">
+              <Calendar size={20} aria-hidden="true" />
+            </div>
+            <div className="flex flex-col items-center gap-gutter-xs max-w-md">
+              <span className="font-mono text-mono-sm text-on-surface-variant">
+                OAUTH TOKEN EXPIRED OR NOT CONNECTED
+              </span>
+              <h3 className="font-headline text-headline-md text-on-surface">
+                Connect Google to Preview Your Calendar
+              </h3>
+              <p className="font-body text-body-sm text-on-surface-variant text-pretty">
+                Authorize read-only Google Calendar access to view your private schedule right next
+                to the communal grid—or switch tabs above for Apple iCloud or .ics.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={reconnectLoading}
+              onClick={onReconnect}
+              className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
+            >
+              <Calendar size={15} aria-hidden="true" />
+              <span>
+                {reconnectLoading ? "Redirecting to Google..." : "Connect Google Calendar"}
+              </span>
+            </button>
           </div>
-          <div className="flex flex-col items-center gap-gutter-xs max-w-md">
-            <span className="font-mono text-mono-sm text-on-surface-variant">
-              OAUTH TOKEN EXPIRED OR MISSING
-            </span>
-            <h3 className="font-headline text-headline-md text-on-surface">
-              Reconnect Google to Preview Your Calendar
-            </h3>
-            <p className="font-body text-body-sm text-on-surface-variant text-pretty">
-              Your Google Calendar access token expired for this session. Reconnect once to view
-              your private schedule right next to the communal grid.
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={reconnectLoading}
-            onClick={onReconnect}
-            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
-          >
-            <Calendar size={15} aria-hidden="true" />
-            <span>{reconnectLoading ? "Redirecting to Google..." : "Reconnect Google Calendar"}</span>
-          </button>
-        </div>
-      ) : errorMessage ? (
-        <div className="h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
-          <div className="w-11 h-11 rounded-full bg-status-busy-container text-on-status-busy-container flex items-center justify-center">
-            <AlertCircle size={20} aria-hidden="true" />
-          </div>
-          <div className="flex flex-col items-center gap-gutter-xs max-w-md">
-            <span className="font-mono text-mono-sm text-on-status-busy-container">
-              ERR_GCAL_VIEW
-            </span>
-            <h3 className="font-headline text-headline-md text-on-surface">
-              Unable to Load Google Calendar
-            </h3>
-            <p className="font-body text-body-sm text-on-surface-variant text-pretty">
-              {errorMessage}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90"
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-            <span>Retry</span>
-          </button>
-        </div>
-      ) : loading ? (
-        <div className="h-[540px] p-gutter-md flex flex-col gap-gutter-sm">
-          <div className="grid grid-cols-7 gap-gutter-xs">
-            {days.map((d) => (
-              <div
-                key={formatObjToIsoDate(d)}
-                className="skeleton-shimmer h-10 rounded-sm"
-              />
-            ))}
-          </div>
-          <div className="grid grid-cols-7 gap-gutter-xs flex-1">
-            {days.map((d, idx) => (
-              <div key={formatObjToIsoDate(d)} className="flex flex-col gap-gutter-sm pt-gutter-sm">
-                <div className="skeleton-shimmer h-16 rounded-sm" />
-                {idx % 2 === 0 && <div className="skeleton-shimmer h-24 rounded-sm mt-8" />}
-                {idx % 3 === 0 && <div className="skeleton-shimmer h-14 rounded-sm mt-4" />}
+        ) : activeSource === "icloud" && !icloudConnected ? (
+          <div className="h-[540px] px-gutter-lg py-gutter-lg overflow-y-auto flex flex-col items-center justify-center">
+            <form
+              onSubmit={handleIcloudSubmit}
+              className="w-full max-w-md bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md shadow-sm"
+            >
+              <div className="flex items-start gap-gutter-sm">
+                <div className="w-9 h-9 rounded bg-secondary-container text-on-secondary-container flex items-center justify-center shrink-0">
+                  <KeyRound size={18} aria-hidden="true" />
+                </div>
+                <div>
+                  <span className="font-mono text-mono-sm text-on-surface-variant">
+                    APPLE ICLOUD CALDAV
+                  </span>
+                  <h3 className="font-headline text-headline-md text-on-surface">
+                    Connect Private iCloud Calendars
+                  </h3>
+                </div>
               </div>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div
-          ref={scrollRef}
-          onScroll={onScroll}
-          className="h-[540px] overflow-y-auto overflow-x-auto relative"
-        >
-          {/* Sticky Day Header */}
-          <div className="sticky top-0 z-20 bg-[#f1f6ff] dark:bg-[#0e192e] border-b border-blue-200/75 dark:border-blue-900/60 min-w-[520px]">
-            <div className="flex">
-              <div className="w-[64px] min-w-[64px] p-gutter-sm border-r border-blue-200/75 dark:border-blue-900/60 sticky left-0 bg-[#f1f6ff] dark:bg-[#0e192e] z-20 flex items-center justify-center">
-                <span className="font-mono text-mono-sm text-on-surface-variant">
-                  {utcOffsetLabel}
+
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="rounded border border-status-busy bg-status-busy-container text-on-status-busy-container px-gutter-md py-gutter-xs font-body text-body-sm flex items-start gap-gutter-xs"
+                >
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
+              <div className="flex flex-col gap-gutter-xs">
+                <label htmlFor="side-apple-id" className="font-label text-label-lg text-on-surface">
+                  Apple ID Email
+                </label>
+                <input
+                  id="side-apple-id"
+                  type="email"
+                  required
+                  placeholder="you@icloud.com"
+                  value={appleIdInput}
+                  onChange={(e) => setAppleIdInput(e.target.value)}
+                  className="w-full rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-xs font-body text-body-md text-on-surface"
+                />
+              </div>
+
+              <div className="flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor="side-app-pass"
+                  className="font-label text-label-lg text-on-surface"
+                >
+                  App-Specific Password
+                </label>
+                <input
+                  id="side-app-pass"
+                  type="password"
+                  required
+                  placeholder="xxxx-xxxx-xxxx-xxxx"
+                  value={appPasswordInput}
+                  onChange={(e) => setAppPasswordInput(e.target.value)}
+                  className="w-full rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-xs font-mono text-mono-sm text-on-surface"
+                />
+                <p className="font-body text-body-sm text-on-surface-variant">
+                  Generate at{" "}
+                  <span className="font-mono text-mono-sm text-on-surface">account.apple.com</span>{" "}
+                  → Sign-In &amp; Security → App-Specific Passwords.
+                </p>
+              </div>
+
+              <div className="rounded bg-surface-low border border-outline-variant p-gutter-sm flex items-start gap-gutter-xs">
+                <ShieldCheck
+                  size={15}
+                  className="text-status-open shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <span className="font-body text-body-sm text-on-surface-variant">
+                  Session-only in memory — your Apple credentials are never stored on our servers.
                 </span>
               </div>
 
-              <div className="flex flex-1">
-                {days.map((d) => {
-                  const dIso = formatObjToIsoDate(d);
-                  const isToday = d.toDateString() === new Date().toDateString();
-                  return (
-                    <div
-                      key={dIso}
-                      className="flex-1 p-gutter-sm border-r border-blue-200/75 dark:border-blue-900/60 last:border-r-0 text-center"
-                    >
-                      <div className="font-label text-label-sm uppercase text-on-surface-variant">
-                        {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}
-                        {isToday ? " · NOW" : ""}
-                      </div>
-                      <div className="font-mono text-mono-md tabular-nums text-on-surface">
-                        {String(d.getDate()).padStart(2, "0")}
-                      </div>
-                    </div>
-                  );
-                })}
+              <button
+                type="submit"
+                disabled={icloudConnecting || !appleIdInput.trim() || !appPasswordInput.trim()}
+                className="btn-press w-full inline-flex items-center justify-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
+              >
+                <KeyRound size={15} aria-hidden="true" />
+                <span>{icloudConnecting ? "Connecting iCloud..." : "Connect iCloud"}</span>
+              </button>
+            </form>
+          </div>
+        ) : activeSource === "ics" && !icsConnected ? (
+          <div className="h-[540px] px-gutter-lg py-gutter-lg overflow-y-auto flex flex-col items-center justify-center">
+            <div className="w-full max-w-md bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md shadow-sm">
+              <div>
+                <span className="font-mono text-mono-sm text-on-surface-variant">
+                  APPLE / UNIVERSAL .ICS
+                </span>
+                <h3 className="font-headline text-headline-md text-on-surface">
+                  Preview a Calendar Feed or .ics File
+                </h3>
               </div>
-            </div>
 
-            {/* All-Day Events Strip (when present) */}
-            {allDayEvents.length > 0 && (
-              <div className="flex border-t border-blue-200/70 dark:border-blue-900/50 bg-[#f5f8ff] dark:bg-[#0c1628]">
-                <div className="w-[64px] min-w-[64px] px-1 py-1 border-r border-blue-200/70 dark:border-blue-900/50 sticky left-0 bg-[#f5f8ff] dark:bg-[#0c1628] z-20 flex items-center justify-center">
-                  <span className="font-mono text-[10px] text-on-surface-variant uppercase">
-                    ALL DAY
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="rounded border border-status-busy bg-status-busy-container text-on-status-busy-container px-gutter-md py-gutter-xs font-body text-body-sm flex items-start gap-gutter-xs"
+                >
+                  <AlertCircle size={15} className="shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{errorMessage}</span>
+                </div>
+              )}
+
+              <form onSubmit={handleIcsUrlSubmit} className="flex flex-col gap-gutter-xs">
+                <label htmlFor="side-ics-url" className="font-label text-label-lg text-on-surface">
+                  Apple Public Calendar / webcal:// URL
+                </label>
+                <div className="flex gap-gutter-xs">
+                  <input
+                    id="side-ics-url"
+                    type="text"
+                    placeholder="webcal://p123-caldav.icloud.com/..."
+                    value={icsUrlInput}
+                    onChange={(e) => setIcsUrlInput(e.target.value)}
+                    className="flex-1 min-w-0 rounded border border-outline-variant bg-surface-low px-gutter-md py-gutter-xs font-mono text-mono-sm text-on-surface"
+                  />
+                  <button
+                    type="submit"
+                    disabled={icsLoading || !icsUrlInput.trim()}
+                    className="btn-press inline-flex items-center gap-1 px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60 shrink-0"
+                  >
+                    <Link2 size={14} aria-hidden="true" />
+                    <span>{icsLoading ? "Loading..." : "Load"}</span>
+                  </button>
+                </div>
+              </form>
+
+              <div className="flex items-center gap-gutter-sm text-on-surface-variant">
+                <div className="flex-1 h-px bg-outline-variant" />
+                <span className="font-mono text-mono-sm">OR UPLOAD FILE</span>
+                <div className="flex-1 h-px bg-outline-variant" />
+              </div>
+
+              <input
+                ref={icsFileInputRef}
+                type="file"
+                accept=".ics,text/calendar"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void onLoadIcsFile(file);
+                  e.target.value = "";
+                }}
+              />
+              <button
+                type="button"
+                disabled={icsLoading}
+                onClick={() => icsFileInputRef.current?.click()}
+                className="btn-press w-full py-gutter-md px-gutter-md rounded border border-dashed border-outline-variant bg-surface-low hover:bg-surface-container flex flex-col items-center justify-center gap-gutter-xs text-center"
+              >
+                <Upload size={18} className="text-primary" aria-hidden="true" />
+                <span className="font-label text-label-lg text-on-surface">
+                  Choose .ics file from Apple Calendar
+                </span>
+                <span className="font-body text-body-sm text-on-surface-variant">
+                  Parsed 100% locally in your browser — no credentials needed
+                </span>
+              </button>
+            </div>
+          </div>
+        ) : errorMessage ? (
+          <div className="h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
+            <div className="w-11 h-11 rounded-full bg-status-busy-container text-on-status-busy-container flex items-center justify-center">
+              <AlertCircle size={20} aria-hidden="true" />
+            </div>
+            <div className="flex flex-col items-center gap-gutter-xs max-w-md">
+              <span className="font-mono text-mono-sm text-on-status-busy-container">
+                ERR_CALENDAR_VIEW
+              </span>
+              <h3 className="font-headline text-headline-md text-on-surface">
+                Unable to Load {headerTitle}
+              </h3>
+              <p className="font-body text-body-sm text-on-surface-variant text-pretty">
+                {errorMessage}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="btn-press inline-flex items-center gap-gutter-xs px-gutter-lg py-gutter-sm rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90"
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              <span>Retry</span>
+            </button>
+          </div>
+        ) : loading ? (
+          <div className="h-[540px] p-gutter-md flex flex-col gap-gutter-sm">
+            <div className="grid grid-cols-7 gap-gutter-xs">
+              {days.map((d) => (
+                <div
+                  key={formatObjToIsoDate(d)}
+                  className="skeleton-shimmer h-10 rounded-sm"
+                />
+              ))}
+            </div>
+            <div className="grid grid-cols-7 gap-gutter-xs flex-1">
+              {days.map((d, idx) => (
+                <div
+                  key={formatObjToIsoDate(d)}
+                  className="flex flex-col gap-gutter-sm pt-gutter-sm"
+                >
+                  <div className="skeleton-shimmer h-16 rounded-sm" />
+                  {idx % 2 === 0 && <div className="skeleton-shimmer h-24 rounded-sm mt-8" />}
+                  {idx % 3 === 0 && <div className="skeleton-shimmer h-14 rounded-sm mt-4" />}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
+          <div
+            ref={scrollRef}
+            onScroll={onScroll}
+            className="h-[540px] overflow-y-auto overflow-x-auto relative"
+          >
+            {/* Sticky Day Header */}
+            <div className="sticky top-0 z-20 bg-[#f1f6ff] dark:bg-[#0e192e] border-b border-blue-200/75 dark:border-blue-900/60 min-w-[520px]">
+              <div className="flex">
+                <div className="w-[64px] min-w-[64px] p-gutter-sm border-r border-blue-200/75 dark:border-blue-900/60 sticky left-0 bg-[#f1f6ff] dark:bg-[#0e192e] z-20 flex items-center justify-center">
+                  <span className="font-mono text-mono-sm text-on-surface-variant">
+                    {utcOffsetLabel}
                   </span>
                 </div>
+
                 <div className="flex flex-1">
                   {days.map((d) => {
                     const dIso = formatObjToIsoDate(d);
-                    const dayAllDay = allDayEvents.filter((ev) => {
-                      if (ev.allDayDateIso) return ev.allDayDateIso === dIso;
-                      const dayMs = new Date(`${dIso}T00:00:00`).getTime();
-                      const sMs = new Date(ev.startIso).getTime();
-                      const eMs = new Date(ev.endIso).getTime();
-                      return eMs > dayMs && sMs < dayMs + 86400000;
-                    });
+                    const isToday = d.toDateString() === new Date().toDateString();
                     return (
                       <div
                         key={dIso}
-                        className="flex-1 p-1 border-r border-blue-200/70 dark:border-blue-900/50 last:border-r-0 flex flex-col gap-1 min-w-0"
+                        className="flex-1 p-gutter-sm border-r border-blue-200/75 dark:border-blue-900/60 last:border-r-0 text-center"
                       >
-                        {dayAllDay.map((ev) => {
-                          const matched = getMatchedStatus(ev);
-                          return (
-                            <button
-                              key={`${ev.id}-${dIso}`}
-                              type="button"
-                              onClick={() => openEventModal(ev)}
-                              title={`${ev.summary}${ev.calendarName ? ` · ${ev.calendarName}` : ""} (All day)`}
-                              style={
-                                sanitizeHexColor(ev.calendarColor)
-                                  ? { borderLeft: `3px solid ${sanitizeHexColor(ev.calendarColor)}` }
-                                  : undefined
-                              }
-                              className="btn-press w-full text-left rounded-sm px-1.5 py-0.5 bg-secondary-container text-on-secondary-container border border-outline-variant font-body text-[11px] truncate flex items-center justify-between gap-1 hover:opacity-90"
-                            >
-                              <span className="truncate">{ev.summary}</span>
-                              {matched && (
-                                <span
-                                  className={`px-1 rounded-sm font-mono text-[9px] shrink-0 ${MATCHED_BADGE[matched].cls}`}
-                                >
-                                  {MATCHED_BADGE[matched].text}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
+                        <div className="font-label text-label-sm uppercase text-on-surface-variant">
+                          {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}
+                          {isToday ? " · NOW" : ""}
+                        </div>
+                        <div className="font-mono text-mono-md tabular-nums text-on-surface">
+                          {String(d.getDate()).padStart(2, "0")}
+                        </div>
                       </div>
                     );
                   })}
                 </div>
               </div>
-            )}
-          </div>
 
-          {/* Empty Banner overlay (non-blocking) */}
-          {events.length === 0 && (
-            <div className="sticky top-[62px] z-10 flex justify-center pointer-events-none pt-gutter-sm">
-              <div className="px-gutter-md py-gutter-xs rounded-full bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant shadow-sm">
-                {selectedCalendarIds.length === 0 && calendars.length > 0
-                  ? "No calendars selected — choose calendars above"
-                  : "No Google Calendar events this week — completely free"}
-              </div>
-            </div>
-          )}
-
-          {/* 24-Hour Scrollable Columns */}
-          <div className="flex min-w-[520px] bg-[#f8faff] dark:bg-[#0a1220]">
-            <div className="w-[64px] min-w-[64px] border-r border-blue-200/70 dark:border-blue-900/50 sticky left-0 bg-[#f5f8ff] dark:bg-[#0c1628] z-10">
-              {hours.map((h) => (
-                <div
-                  key={h}
-                  className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-blue-200/60 dark:border-blue-900/45"
-                >
-                  {`${String(h).padStart(2, "0")}:00`}
-                </div>
-              ))}
-            </div>
-
-            <div className="flex flex-1 relative">
-              {days.map((d) => {
-                const dIso = formatObjToIsoDate(d);
-                const dayStartMs = new Date(`${dIso}T00:00:00`).getTime();
-                const dayEndMs = dayStartMs + 86400000;
-                const dayTimed = timedEvents.filter((ev) => {
-                  const sMs = new Date(ev.startIso).getTime();
-                  const eMs = new Date(ev.endIso).getTime();
-                  return eMs > dayStartMs && sMs < dayEndMs;
-                });
-                const placed = layoutDayTimedEvents(dayTimed, dayStartMs, dayEndMs);
-
-                return (
-                  <div
-                    key={dIso}
-                    className="relative flex-1 min-w-0 border-r border-blue-200/60 dark:border-blue-900/45 last:border-r-0"
-                    style={{ height: "1440px" }}
-                  >
-                    {hours.map((h) => (
-                      <div
-                        key={h}
-                        className="h-[60px] border-b border-blue-200/60 dark:border-blue-900/45 relative"
-                      >
-                        <div className="absolute inset-x-0 top-1/2 border-b border-blue-200/50 dark:border-blue-900/35 opacity-50" />
-                      </div>
-                    ))}
-
-                    {placed.map(({ item, startMins, endMins, lane, laneCount }) => {
-                      const top = startMins * PIXELS_PER_MIN;
-                      const height = Math.max(22, (endMins - startMins) * PIXELS_PER_MIN);
-                      const widthPct = 100 / laneCount;
-                      const leftPct = lane * widthPct;
-                      const matched = getMatchedStatus(item);
-
+              {/* All-Day Events Strip (when present) */}
+              {allDayEvents.length > 0 && (
+                <div className="flex border-t border-blue-200/70 dark:border-blue-900/50 bg-[#f5f8ff] dark:bg-[#0c1628]">
+                  <div className="w-[64px] min-w-[64px] px-1 py-1 border-r border-blue-200/70 dark:border-blue-900/50 sticky left-0 bg-[#f5f8ff] dark:bg-[#0c1628] z-20 flex items-center justify-center">
+                    <span className="font-mono text-[10px] text-on-surface-variant uppercase">
+                      ALL DAY
+                    </span>
+                  </div>
+                  <div className="flex flex-1">
+                    {days.map((d) => {
+                      const dIso = formatObjToIsoDate(d);
+                      const dayAllDay = allDayEvents.filter((ev) => {
+                        if (ev.allDayDateIso) return ev.allDayDateIso === dIso;
+                        const dayMs = new Date(`${dIso}T00:00:00`).getTime();
+                        const sMs = new Date(ev.startIso).getTime();
+                        const eMs = new Date(ev.endIso).getTime();
+                        return eMs > dayMs && sMs < dayMs + 86400000;
+                      });
                       return (
-                        <button
-                          key={`${item.id}-${dIso}`}
-                          type="button"
-                          onClick={() => openEventModal(item)}
-                          title={`${item.summary}${
-                            item.calendarName ? ` · ${item.calendarName}` : ""
-                          } (${formatTimeHm(item.startIso)} – ${formatTimeHm(item.endIso)})`}
-                          style={{
-                            position: "absolute",
-                            top: `${top}px`,
-                            height: `${height}px`,
-                            left: `calc(${leftPct}% + 2px)`,
-                            width: `calc(${widthPct}% - 4px)`,
-                            zIndex: 2,
-                            borderLeft: sanitizeHexColor(item.calendarColor)
-                              ? `3px solid ${sanitizeHexColor(item.calendarColor)}`
-                              : undefined,
-                          }}
-                          className="btn-press text-left rounded-sm px-1.5 py-1 overflow-hidden border border-primary/40 bg-primary-container text-on-primary-container hover:border-primary shadow-sm flex flex-col justify-between"
+                        <div
+                          key={dIso}
+                          className="flex-1 p-1 border-r border-blue-200/70 dark:border-blue-900/50 last:border-r-0 flex flex-col gap-1 min-w-0"
                         >
-                          <div className="min-w-0">
-                            <div className="font-title text-[11px] leading-tight font-semibold truncate">
-                              {item.summary}
-                            </div>
-                            {height >= 36 && (
-                              <div className="font-mono text-[10px] opacity-80 truncate">
-                                {formatTimeHm(item.startIso)} – {formatTimeHm(item.endIso)}
-                              </div>
-                            )}
-                          </div>
-                          {matched && height >= 46 && (
-                            <span
-                              className={`self-start px-1 py-0.2 rounded-sm font-mono text-[9px] leading-tight ${MATCHED_BADGE[matched].cls}`}
-                            >
-                              {MATCHED_BADGE[matched].text}
-                            </span>
-                          )}
-                        </button>
+                          {dayAllDay.map((ev) => {
+                            const matched = getMatchedStatus(ev);
+                            return (
+                              <button
+                                key={`${ev.id}-${dIso}`}
+                                type="button"
+                                onClick={() => openEventModal(ev)}
+                                title={`${ev.summary}${
+                                  ev.calendarName ? ` · ${ev.calendarName}` : ""
+                                } (All day)`}
+                                style={
+                                  sanitizeHexColor(ev.calendarColor)
+                                    ? {
+                                        borderLeft: `3px solid ${sanitizeHexColor(
+                                          ev.calendarColor
+                                        )}`,
+                                      }
+                                    : undefined
+                                }
+                                className="btn-press w-full text-left rounded-sm px-1.5 py-0.5 bg-secondary-container text-on-secondary-container border border-outline-variant font-body text-[11px] truncate flex items-center justify-between gap-1 hover:opacity-90"
+                              >
+                                <span className="truncate">{ev.summary}</span>
+                                {matched && (
+                                  <span
+                                    className={`px-1 rounded-sm font-mono text-[9px] shrink-0 ${MATCHED_BADGE[matched].cls}`}
+                                  >
+                                    {MATCHED_BADGE[matched].text}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
                       );
                     })}
                   </div>
-                );
-              })}
+                </div>
+              )}
+            </div>
+
+            {/* Empty Banner overlay (non-blocking) */}
+            {events.length === 0 && (
+              <div className="sticky top-[62px] z-10 flex justify-center pointer-events-none pt-gutter-sm">
+                <div className="px-gutter-md py-gutter-xs rounded-full bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant shadow-sm">
+                  {selectedCalendarIds.length === 0 && calendars.length > 0
+                    ? "No calendars selected — choose calendars above"
+                    : "No events this week — completely free"}
+                </div>
+              </div>
+            )}
+
+            {/* 24-Hour Scrollable Columns */}
+            <div className="flex min-w-[520px] bg-[#f8faff] dark:bg-[#0a1220]">
+              <div className="w-[64px] min-w-[64px] border-r border-blue-200/70 dark:border-blue-900/50 sticky left-0 bg-[#f5f8ff] dark:bg-[#0c1628] z-10">
+                {hours.map((h) => (
+                  <div
+                    key={h}
+                    className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-blue-200/60 dark:border-blue-900/45"
+                  >
+                    {`${String(h).padStart(2, "0")}:00`}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-1 relative">
+                {days.map((d) => {
+                  const dIso = formatObjToIsoDate(d);
+                  const dayStartMs = new Date(`${dIso}T00:00:00`).getTime();
+                  const dayEndMs = dayStartMs + 86400000;
+                  const dayTimed = timedEvents.filter((ev) => {
+                    const sMs = new Date(ev.startIso).getTime();
+                    const eMs = new Date(ev.endIso).getTime();
+                    return eMs > dayStartMs && sMs < dayEndMs;
+                  });
+                  const placed = layoutDayTimedEvents(dayTimed, dayStartMs, dayEndMs);
+
+                  return (
+                    <div
+                      key={dIso}
+                      className="relative flex-1 min-w-0 border-r border-blue-200/60 dark:border-blue-900/45 last:border-r-0"
+                      style={{ height: "1440px" }}
+                    >
+                      {hours.map((h) => (
+                        <div
+                          key={h}
+                          className="h-[60px] border-b border-blue-200/60 dark:border-blue-900/45 relative"
+                        >
+                          <div className="absolute inset-x-0 top-1/2 border-b border-blue-200/50 dark:border-blue-900/35 opacity-50" />
+                        </div>
+                      ))}
+
+                      {placed.map(({ item, startMins, endMins, lane, laneCount }) => {
+                        const top = startMins * PIXELS_PER_MIN;
+                        const height = Math.max(22, (endMins - startMins) * PIXELS_PER_MIN);
+                        const widthPct = 100 / laneCount;
+                        const leftPct = lane * widthPct;
+                        const matched = getMatchedStatus(item);
+
+                        return (
+                          <button
+                            key={`${item.id}-${dIso}`}
+                            type="button"
+                            onClick={() => openEventModal(item)}
+                            title={`${item.summary}${
+                              item.calendarName ? ` · ${item.calendarName}` : ""
+                            } (${formatTimeHm(item.startIso)} – ${formatTimeHm(item.endIso)})`}
+                            style={{
+                              position: "absolute",
+                              top: `${top}px`,
+                              height: `${height}px`,
+                              left: `calc(${leftPct}% + 2px)`,
+                              width: `calc(${widthPct}% - 4px)`,
+                              zIndex: 2,
+                              borderLeft: sanitizeHexColor(item.calendarColor)
+                                ? `3px solid ${sanitizeHexColor(item.calendarColor)}`
+                                : undefined,
+                            }}
+                            className="btn-press text-left rounded-sm px-1.5 py-1 overflow-hidden border border-primary/40 bg-primary-container text-on-primary-container hover:border-primary shadow-sm flex flex-col justify-between"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-title text-[11px] leading-tight font-semibold truncate">
+                                {item.summary}
+                              </div>
+                              {height >= 36 && (
+                                <div className="font-mono text-[10px] opacity-80 truncate">
+                                  {formatTimeHm(item.startIso)} – {formatTimeHm(item.endIso)}
+                                </div>
+                              )}
+                            </div>
+                            {matched && height >= 46 && (
+                              <span
+                                className={`self-start px-1 py-0.2 rounded-sm font-mono text-[9px] leading-tight ${MATCHED_BADGE[matched].cls}`}
+                              >
+                                {MATCHED_BADGE[matched].text}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
       </div>
 
-      {/* Multi-Select Google Calendar Picker Portal */}
+      {/* Multi-Select Calendar Picker Portal */}
       {isPickerMounted &&
         pickerPos &&
         typeof document !== "undefined" &&
@@ -700,7 +1040,7 @@ export function GoogleCalendarSideView({
             />
             <section
               role="dialog"
-              aria-label="Select Google calendars"
+              aria-label={`Select ${sourceLabelUpper} calendars`}
               style={{
                 position: "fixed",
                 top: `${pickerPos.top}px`,
@@ -716,7 +1056,7 @@ export function GoogleCalendarSideView({
             >
               <div className="flex items-center justify-between gap-gutter-sm">
                 <span className="font-label text-label-sm text-on-surface-variant">
-                  GOOGLE CALENDARS
+                  {sourceLabelUpper} CALENDARS
                 </span>
                 <div className="flex items-center gap-gutter-xs">
                   <button
@@ -754,7 +1094,8 @@ export function GoogleCalendarSideView({
                       <span
                         className="w-2.5 h-2.5 rounded-full shrink-0"
                         style={{
-                          backgroundColor: sanitizeHexColor(cal.backgroundColor) || "var(--primary)",
+                          backgroundColor:
+                            sanitizeHexColor(cal.backgroundColor) || "var(--primary)",
                         }}
                         aria-hidden="true"
                       />
@@ -772,14 +1113,16 @@ export function GoogleCalendarSideView({
               </div>
 
               <div className="pt-gutter-xs border-t border-outline-variant font-body text-[11px] text-on-surface-variant">
-                Preview only — &ldquo;Sync Google&rdquo; still imports your Primary calendar.
+                {activeSource === "google"
+                  ? "Preview only — “Sync Google” imports your Primary calendar."
+                  : "Use “Sync Busy” in the header to import all selected calendars."}
               </div>
             </section>
           </>,
           document.body
         )}
 
-      {/* Quick-Mark Private Google Event Modal Portal */}
+      {/* Quick-Mark Private Calendar Event Modal Portal */}
       {selectedEvent &&
         typeof document !== "undefined" &&
         createPortal(
@@ -797,7 +1140,7 @@ export function GoogleCalendarSideView({
               <div className="flex items-start justify-between gap-gutter-sm">
                 <div className="flex flex-col gap-gutter-xs min-w-0">
                   <span className="font-label text-label-sm text-on-surface-variant">
-                    PRIVATE GOOGLE EVENT
+                    PRIVATE {sourceLabelUpper} EVENT
                   </span>
                   <h3
                     id="gcal-quickmark-title"
@@ -834,7 +1177,10 @@ export function GoogleCalendarSideView({
                   <Clock size={14} aria-hidden="true" />
                   <span>
                     {selectedEvent.isAllDay
-                      ? `${selectedEvent.allDayDateIso || formatObjToIsoDate(new Date(selectedEvent.startIso))} · All day (00:00 – 23:59)`
+                      ? `${
+                          selectedEvent.allDayDateIso ||
+                          formatObjToIsoDate(new Date(selectedEvent.startIso))
+                        } · All day (00:00 – 23:59)`
                       : `${new Date(selectedEvent.startIso).toLocaleDateString(undefined, {
                           weekday: "short",
                           month: "short",
@@ -853,10 +1199,14 @@ export function GoogleCalendarSideView({
               </div>
 
               <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex items-start gap-gutter-sm">
-                <ShieldCheck size={16} className="text-status-open shrink-0 mt-0.5" aria-hidden="true" />
+                <ShieldCheck
+                  size={16}
+                  className="text-status-open shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
                 <p className="font-body text-body-sm text-on-surface-variant">
-                  Only you see this Google title. Marking the group grid adds a color block without
-                  sharing the event name unless you opt in below.
+                  Only you see this title. Marking the group grid adds a color block without sharing
+                  the event name unless you opt in below.
                 </p>
               </div>
 
@@ -869,7 +1219,7 @@ export function GoogleCalendarSideView({
                       onChange={(e) => setIncludeTitle(e.target.checked)}
                       className="rounded border-outline-variant"
                     />
-                    <span>Include Google title as custom note on the group grid</span>
+                    <span>Include event title as custom note on the group grid</span>
                   </label>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-xs pt-gutter-xs">

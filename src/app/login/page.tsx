@@ -24,12 +24,33 @@ function LoginContent() {
   const [isAnonymous, setIsAnonymous] = useState(false);
 
   useEffect(() => {
+    let active = true;
+
     supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session?.user?.is_anonymous) {
+      if (!active || !session?.user) return;
+      if (session.user.is_anonymous) {
         setIsAnonymous(true);
+      } else {
+        router.replace(safeNext);
       }
     });
-  }, []);
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!active || !session?.user) return;
+      if (session.user.is_anonymous) {
+        setIsAnonymous(true);
+      } else {
+        router.replace(safeNext);
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [router, safeNext]);
 
   const handleEmailSignUp = async (e: React.FormEvent) => {
     e.preventDefault();

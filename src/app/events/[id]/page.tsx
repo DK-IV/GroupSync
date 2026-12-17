@@ -1366,6 +1366,7 @@ export default function EventPlanningRoom() {
           {activeTab === "calendar" && (
             <CommunalCalendar
               eventId={eventId}
+              eventTitle={eventDetails.title}
               participantId={participant.id}
               participantName={participant.guest_name ?? undefined}
               startDate={eventDetails.start_date ?? undefined}
@@ -1391,6 +1392,7 @@ export default function EventPlanningRoom() {
           {activeTab === "agenda" && (
             <AgendaModule
               eventId={eventId}
+              eventTitle={eventDetails.title}
               startDate={eventDetails.start_date ?? undefined}
               endDate={eventDetails.end_date ?? undefined}
               canEdit={canEditAgenda}
