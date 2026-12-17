@@ -190,9 +190,6 @@ function LoginContent() {
             <span className="font-mono text-mono-sm text-on-surface-variant">
               {isAnonymous ? "UPGRADE GUEST SESSION" : "HOST ACCESS"}
             </span>
-            <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-open-container text-on-status-open-container font-label text-label-sm">
-              TERMINAL AUTH
-            </span>
           </div>
 
           <div className="flex flex-col gap-gutter-xs">
@@ -358,13 +355,6 @@ function LoginContent() {
             </Link>
             .
           </p>
-
-          <div className="pt-gutter-sm border-t border-outline-variant flex items-center justify-between">
-            <span className="font-mono text-mono-sm text-on-surface-variant">
-              CALENDAR.READONLY SCOPE
-            </span>
-            <span className="font-mono text-mono-sm text-on-surface-variant">SUPABASE AUTH</span>
-          </div>
         </section>
       </main>
     </div>

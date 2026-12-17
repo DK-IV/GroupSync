@@ -29,7 +29,7 @@ const FEATURES = [
     title: "Availability Aggregation & Best Time Engine",
     description:
       "Sync busy blocks from Google Calendar, Apple iCloud, or .ics feeds with event titles stripped by default, paint Open or Negotiable time windows, and surface the top 3 optimal equilibrium slots.",
-    image: "/showcase/calendar-v2.png",
+    image: "/showcase/calendar-v3.png",
     alt: "Communal Availability Calendar",
     width: 1024,
     height: 574,
@@ -53,7 +53,7 @@ const FEATURES = [
     title: "Shared Meeting & Event Checklist",
     description:
       "Pull top-ranked brainstorm picks or quick-add tasks into a finalized agenda checklist. Reorder items via drag-and-drop and check them off live with your group.",
-    image: "/showcase/agenda-v2.png",
+    image: "/showcase/agenda-v3.png",
     alt: "GroupSync Agenda Checklist",
     width: 1024,
     height: 552,
