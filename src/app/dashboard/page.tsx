@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, useRef, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import { supabase } from "@/utils/supabase";
 import { isSafeHttpUrl, sanitizeHttpUrl } from "@/utils/urlSafety";
 import { ensureUserProfile } from "@/utils/userProfile";
@@ -30,8 +30,6 @@ import {
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-const emptySubscribe = () => () => {};
-
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "GS";
@@ -49,12 +47,6 @@ export default function DashboardPage() {
   const router = useRouter();
   const createTitleRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
-
-  const localTimezone = useSyncExternalStore(
-    emptySubscribe,
-    () => Intl.DateTimeFormat().resolvedOptions().timeZone || "Local",
-    () => "UTC"
-  );
 
   // Quick Create Form state (Right Rail)
   const [createTitle, setCreateTitle] = useState("");
@@ -508,9 +500,6 @@ export default function DashboardPage() {
               <h1 className="font-headline text-headline-md text-on-surface">
                 My Planning Sessions
               </h1>
-              <span className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm">
-                LIVE WORKSPACE
-              </span>
             </div>
           </div>
 
@@ -714,10 +703,10 @@ export default function DashboardPage() {
         </div>
       </header>
 
-      {/* Main 12-Column Host Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-xl py-gutter-lg grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start animate-terminal-enter">
-        {/* Left Column: KPI Strip + Active Sessions Ledger (8 cols) */}
-        <section className="lg:col-span-8 flex flex-col gap-gutter-md">
+      {/* Main Host Workspace */}
+      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-xl py-gutter-lg flex flex-col gap-gutter-md animate-terminal-enter">
+        {/* KPI Strip + Active Sessions Ledger */}
+        <section className="flex flex-col gap-gutter-md">
           {/* Host Metrics Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-gutter-md">
             <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-col gap-gutter-xs">
@@ -763,19 +752,20 @@ export default function DashboardPage() {
 
           {/* Sessions Ledger States: Loading -> Error -> Empty -> List */}
           {loadingEvents ? (
-            <div className="flex flex-col gap-gutter-md">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md">
               {[0, 1].map((i) => (
                 <div
                   key={i}
                   className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md"
                 >
-                  <div className="flex items-start justify-between gap-gutter-md">
-                    <div className="flex flex-col gap-gutter-xs flex-1">
-                      <div className="skeleton-shimmer h-5 w-24 rounded-sm" />
-                      <div className="skeleton-shimmer h-6 w-2/3 rounded-sm" />
-                      <div className="skeleton-shimmer h-4 w-1/2 rounded-sm" />
-                    </div>
+                  <div className="flex flex-col gap-gutter-xs flex-1">
+                    <div className="skeleton-shimmer h-5 w-24 rounded-sm" />
+                    <div className="skeleton-shimmer h-6 w-2/3 rounded-sm" />
+                    <div className="skeleton-shimmer h-4 w-1/2 rounded-sm" />
+                  </div>
+                  <div className="flex items-center justify-between gap-gutter-xs">
                     <div className="skeleton-shimmer h-8 w-36 rounded" />
+                    <div className="skeleton-shimmer h-8 w-20 rounded" />
                   </div>
                 </div>
               ))}
@@ -832,7 +822,7 @@ export default function DashboardPage() {
               </div>
             </EmptyState>
           ) : (
-            <div className="flex flex-col gap-gutter-md">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md">
               {events.map((ev) => {
                 const isHost = ev.host_id === user.id;
                 const isPlanning = (ev.status || "planning") === "planning";
@@ -842,48 +832,48 @@ export default function DashboardPage() {
                 return (
                   <article
                     key={ev.id}
-                    className={`bg-surface-lowest border ${
+                    className={`h-full bg-surface-lowest border ${
                       isPlanning ? "border-status-open" : "border-outline-variant"
                     } rounded-md p-gutter-lg flex flex-col gap-gutter-md`}
                   >
-                    <header className="flex flex-col sm:flex-row sm:items-start justify-between gap-gutter-md">
-                      <div className="flex items-start gap-gutter-md min-w-0">
-                        {safeImg && (
-                          /* eslint-disable-next-line @next/next/no-img-element */
-                          <img
-                            src={safeImg}
-                            alt={ev.title}
-                            className="w-16 h-16 rounded border border-outline-variant object-cover shrink-0 bg-surface-low"
-                          />
-                        )}
-                        <div className="flex flex-col gap-gutter-xs min-w-0">
-                          <div className="flex flex-wrap items-center gap-gutter-sm">
-                            <span
-                              className={`px-gutter-sm py-gutter-xs rounded-sm font-mono text-mono-sm uppercase ${
-                                isPlanning
-                                  ? "bg-status-open-container text-on-status-open-container"
-                                  : "bg-secondary-container text-on-secondary-container"
-                              }`}
-                            >
-                              {ev.status || "PLANNING"}
+                    <header className="flex items-start gap-gutter-md min-w-0">
+                      {safeImg && (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          src={safeImg}
+                          alt={ev.title}
+                          className="w-24 sm:w-32 h-20 rounded border border-outline-variant object-cover shrink-0 bg-surface-low"
+                        />
+                      )}
+                      <div className="flex flex-col gap-gutter-xs min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-gutter-sm">
+                          <span
+                            className={`px-gutter-sm py-gutter-xs rounded-sm font-mono text-mono-sm uppercase ${
+                              isPlanning
+                                ? "bg-status-open-container text-on-status-open-container"
+                                : "bg-secondary-container text-on-secondary-container"
+                            }`}
+                          >
+                            {ev.status || "PLANNING"}
+                          </span>
+                          {(ev.start_date || ev.end_date) && (
+                            <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
+                              {ev.start_date || "?"} – {ev.end_date || "?"}
                             </span>
-                            {(ev.start_date || ev.end_date) && (
-                              <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
-                                {ev.start_date || "?"} – {ev.end_date || "?"}
-                              </span>
-                            )}
-                          </div>
-                          <h2 className="font-headline text-headline-md text-on-surface truncate">
-                            {ev.title || "Untitled Session"}
-                          </h2>
-                          <p className="font-body text-body-sm text-on-surface-variant">
-                            {isHost ? "You host this session" : "Invited collaborator"} · Click Open
-                            to edit calendar, ideas &amp; agenda
-                          </p>
+                          )}
                         </div>
+                        <h2 className="font-headline text-headline-md text-on-surface truncate">
+                          {ev.title || "Untitled Session"}
+                        </h2>
+                        <p className="font-body text-body-sm text-on-surface-variant">
+                          {isHost ? "You host this session" : "Invited collaborator"} · Click Open
+                          to edit calendar, ideas &amp; agenda
+                        </p>
                       </div>
+                    </header>
 
-                      <div className="flex flex-wrap items-center gap-gutter-xs shrink-0">
+                    <div className="flex flex-wrap items-center justify-between gap-gutter-xs mt-auto">
+                      <div className="flex flex-wrap items-center gap-gutter-xs">
                         <button
                           type="button"
                           onClick={() => handleCopyInvite(ev.id)}
@@ -924,16 +914,16 @@ export default function DashboardPage() {
                             <Trash2 size={15} aria-hidden="true" />
                           </button>
                         )}
-
-                        <Link
-                          href={`/events/${ev.id}`}
-                          className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90"
-                        >
-                          <span>Open</span>
-                          <ArrowRight size={14} aria-hidden="true" />
-                        </Link>
                       </div>
-                    </header>
+
+                      <Link
+                        href={`/events/${ev.id}`}
+                        className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90"
+                      >
+                        <span>Open</span>
+                        <ArrowRight size={14} aria-hidden="true" />
+                      </Link>
+                    </div>
 
                     <footer className="pt-gutter-sm border-t border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm">
                       {isHost ? (
@@ -962,10 +952,6 @@ export default function DashboardPage() {
                           ROLE: COLLABORATOR
                         </span>
                       )}
-
-                      <span className="font-mono text-mono-sm text-on-surface-variant">
-                        /events/{ev.id.slice(0, 8)}...
-                      </span>
                     </footer>
                   </article>
                 );
@@ -973,38 +959,6 @@ export default function DashboardPage() {
             </div>
           )}
         </section>
-
-        {/* Right Intelligence Rail: Stored Preferences (4 cols) */}
-        <aside className="lg:col-span-4 flex flex-col gap-gutter-md">
-          {/* Stored Preferences Card */}
-          <section className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-sm">
-            <div className="flex items-center justify-between">
-              <span className="font-label text-label-sm text-on-surface-variant">
-                STORED PREFERENCES
-              </span>
-              <Link
-                href="/dashboard/settings"
-                className="font-mono text-mono-sm text-primary hover:underline"
-              >
-                EDIT PROFILE
-              </Link>
-            </div>
-            <div className="flex items-center justify-between py-gutter-xs border-b border-outline-variant">
-              <span className="font-body text-body-sm text-on-surface">Google Calendar Scope</span>
-              <span className="font-mono text-mono-sm text-status-open">READONLY</span>
-            </div>
-            <div className="flex items-center justify-between py-gutter-xs border-b border-outline-variant">
-              <span className="font-body text-body-sm text-on-surface">Local Timezone</span>
-              <span className="font-mono text-mono-sm text-on-surface truncate max-w-[160px]">
-                {localTimezone}
-              </span>
-            </div>
-            <div className="flex items-center justify-between py-gutter-xs">
-              <span className="font-body text-body-sm text-on-surface">Privacy Mode</span>
-              <span className="font-mono text-mono-sm text-on-surface">BUSY_ONLY</span>
-            </div>
-          </section>
-        </aside>
       </main>
 
       {/* Edit Event Modal */}

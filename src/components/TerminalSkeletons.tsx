@@ -39,8 +39,8 @@ export function DashboardSkeleton() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-xl py-gutter-lg grid grid-cols-1 lg:grid-cols-12 gap-gutter-lg items-start">
-        <section className="lg:col-span-8 flex flex-col gap-gutter-md">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-xl py-gutter-lg flex flex-col gap-gutter-md">
+        <section className="flex flex-col gap-gutter-md">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-gutter-md">
             {[0, 1, 2].map((i) => (
               <div
@@ -54,12 +54,12 @@ export function DashboardSkeleton() {
             ))}
           </div>
 
-          {[0, 1, 2].map((i) => (
-            <div
-              key={i}
-              className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md"
-            >
-              <div className="flex items-start justify-between gap-gutter-md">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-gutter-md">
+            {[0, 1, 2, 3].map((i) => (
+              <div
+                key={i}
+                className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md"
+              >
                 <div className="flex flex-col gap-gutter-xs flex-1">
                   <div className="flex items-center gap-gutter-sm">
                     <SkeletonBlock className="h-5 w-20" />
@@ -68,30 +68,20 @@ export function DashboardSkeleton() {
                   <SkeletonBlock className="h-6 w-2/3" />
                   <SkeletonBlock className="h-4 w-1/2" />
                 </div>
-                <div className="flex items-center gap-gutter-xs">
-                  <SkeletonBlock className="h-8 w-24 rounded" />
+                <div className="flex items-center justify-between gap-gutter-xs">
+                  <div className="flex items-center gap-gutter-xs">
+                    <SkeletonBlock className="h-8 w-24 rounded" />
+                    <SkeletonBlock className="h-8 w-16 rounded" />
+                  </div>
                   <SkeletonBlock className="h-8 w-20 rounded" />
                 </div>
+                <div className="pt-gutter-sm border-t border-outline-variant flex items-center justify-between">
+                  <SkeletonBlock className="h-6 w-48" />
+                </div>
               </div>
-              <div className="pt-gutter-sm border-t border-outline-variant flex items-center justify-between">
-                <SkeletonBlock className="h-6 w-48" />
-                <SkeletonBlock className="h-4 w-28" />
-              </div>
-            </div>
-          ))}
-        </section>
-
-        <aside className="lg:col-span-4 flex flex-col gap-gutter-md">
-          <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-sm">
-            <div className="flex items-center justify-between">
-              <SkeletonBlock className="h-3 w-36" />
-              <SkeletonBlock className="h-3 w-20" />
-            </div>
-            <SkeletonBlock className="h-6 w-full" />
-            <SkeletonBlock className="h-6 w-full" />
-            <SkeletonBlock className="h-6 w-full" />
+            ))}
           </div>
-        </aside>
+        </section>
       </main>
     </div>
   );

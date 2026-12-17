@@ -14,13 +14,13 @@ import { BackButton } from "@/components/BackButton";
 const FEATURES = [
   {
     kicker: "MODULE 00 · HOST TERMINAL",
-    title: "Centralized Session Dashboard",
+    title: "Centralised Session Dashboard",
     description:
       "Launch planning rooms from a crisp multi-session ledger. Configure guest permission modes, copy invite links in one click, and track active participation across devices.",
-    image: "/showcase/dashboard.png",
+    image: "/showcase/dashboard-v2.png",
     alt: "GroupSync Host Dashboard",
     width: 1024,
-    height: 455,
+    height: 470,
     icon: Users,
     badge: "FULL EDIT · SUGGESTION · VIEW ONLY",
   },
@@ -40,13 +40,13 @@ const FEATURES = [
     kicker: "MODULE 02 · IDEA & MEDIA EXCHANGE",
     title: "Short-Form Video Unfurling & Ranked Voting",
     description:
-      "Paste YouTube, TikTok, and Instagram links alongside text ideas. Participants rank their top choices and Borda/runoff scoring establishes group consensus.",
+      "Paste YouTube, TikTok, and Instagram links alongside text ideas. Participants rank their top choices and vote/runoff scoring establishes group consensus.",
     image: "/showcase/brainstorm.png",
     alt: "Brainstorming Hub",
     width: 1024,
     height: 669,
     icon: LinkIcon,
-    badge: "RANKED CHOICE · BORDA CONSENSUS",
+    badge: "RANKED CHOICE · VOTE CONSENSUS",
   },
   {
     kicker: "MODULE 03 · AGENDA CHECKLIST",

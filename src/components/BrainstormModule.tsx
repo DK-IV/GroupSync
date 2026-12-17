@@ -512,7 +512,7 @@ export default function BrainstormModule({
                 IDEA &amp; MEDIA EXCHANGE
               </span>
               <h2 className="font-headline text-headline-md text-on-surface">
-                Unfurl Short-Form Video or Pitch an Idea
+                Suggestion Board
               </h2>
             </div>
             <span className="font-mono text-mono-sm text-on-surface-variant">
@@ -616,7 +616,7 @@ export default function BrainstormModule({
               </button>
             </div>
             <span className="font-mono text-mono-sm text-on-surface-variant">
-              BORDA: 1ST = 3PT · 2ND = 2PT · 3RD = 1PT
+              VOTE: 1ST = 3PT · 2ND = 2PT · 3RD = 1PT
             </span>
           </div>
         </div>
@@ -701,7 +701,7 @@ export default function BrainstormModule({
           <div className="flex items-center justify-between gap-gutter-sm">
             <div>
               <span className="font-label text-label-sm text-on-surface-variant">
-                BORDA COUNT CONSENSUS
+                VOTE COUNT CONSENSUS
               </span>
               <h2 className="font-headline text-headline-md text-on-surface">Top Ranked Picks</h2>
             </div>
