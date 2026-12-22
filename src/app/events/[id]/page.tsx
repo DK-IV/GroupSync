@@ -10,6 +10,7 @@ import { useToast } from "@/components/ToastProvider";
 import { EventRoomSkeleton } from "@/components/TerminalSkeletons";
 import { BackButton } from "@/components/BackButton";
 import { GuestIdentityMenu } from "@/components/GuestIdentityMenu";
+import { MobileRoomTabBar } from "@/components/MobileRoomTabBar";
 import type {
   EventRecord,
   GuestDirectoryEntry,
@@ -74,6 +75,36 @@ export default function EventPlanningRoom() {
   const [guestError, setGuestError] = useState<string | null>(null);
   const [guestLoading, setGuestLoading] = useState(false);
   const guestPinInputRef = useRef<HTMLInputElement>(null);
+  const roomHeaderRef = useRef<HTMLElement>(null);
+  const isRoomReady = Boolean(eventDetails && participant);
+
+  useEffect(() => {
+    if (!isRoomReady) return;
+    const el = roomHeaderRef.current;
+    if (!el) return;
+
+    const updateHeaderHeight = () => {
+      document.documentElement.style.setProperty(
+        "--room-header-h",
+        `${Math.round(el.getBoundingClientRect().height)}px`
+      );
+    };
+
+    updateHeaderHeight();
+
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      resizeObserver = new ResizeObserver(updateHeaderHeight);
+      resizeObserver.observe(el);
+    }
+    window.addEventListener("resize", updateHeaderHeight);
+
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", updateHeaderHeight);
+      document.documentElement.style.removeProperty("--room-header-h");
+    };
+  }, [isRoomReady]);
 
   const refreshGuestDirectory = useCallback(async () => {
     const { data, error } = await supabase.rpc("get_event_guest_directory", {
@@ -1147,7 +1178,10 @@ export default function EventPlanningRoom() {
   return (
     <div className="min-h-screen flex flex-col bg-surface text-on-surface">
       {/* Persistent Terminal Top Bar (Shell Parity across all 3 modules) */}
-      <header className="sticky top-0 z-30 bg-surface-lowest border-b border-outline-variant px-gutter-xl py-gutter-md">
+      <header
+        ref={roomHeaderRef}
+        className="sticky top-0 z-30 bg-surface-lowest border-b border-outline-variant px-gutter-md md:px-gutter-xl py-gutter-sm md:py-gutter-md"
+      >
         <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-gutter-md">
           {/* Left: Brand + Session Title + Status */}
           <div className="flex items-center gap-gutter-md min-w-0">
@@ -1251,8 +1285,8 @@ export default function EventPlanningRoom() {
             )}
           </div>
 
-          {/* Center: Module Switcher Tabs */}
-          <nav aria-label="Workspace modules" className="order-3 lg:order-2 w-full lg:w-auto">
+          {/* Center: Module Switcher Tabs (desktop; mobile uses floating Liquid Glass tab bar) */}
+          <nav aria-label="Workspace modules" className="hidden md:block order-3 lg:order-2 w-full lg:w-auto">
             <div role="tablist" className="inline-flex items-center gap-gutter-lg">
               <button
                 type="button"
@@ -1361,7 +1395,7 @@ export default function EventPlanningRoom() {
       </header>
 
       {/* Main 12-Column Module Workspace */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-xl py-gutter-lg">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-gutter-sm sm:px-gutter-md md:px-gutter-xl pt-gutter-md pb-28 md:py-gutter-lg">
         <div key={activeTab} className="animate-terminal-enter">
           {activeTab === "calendar" && (
             <CommunalCalendar
@@ -1403,6 +1437,9 @@ export default function EventPlanningRoom() {
           )}
         </div>
       </main>
+
+      {/* Mobile-only iOS 26 Liquid Glass Floating Bottom Tab Bar */}
+      <MobileRoomTabBar activeTab={activeTab} onSelectTab={setActiveTab} />
     </div>
   );
 }

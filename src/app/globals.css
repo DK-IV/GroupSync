@@ -282,6 +282,89 @@
   animation: backdrop-exit 160ms ease-in both;
 }
 
+@keyframes ios-popover-enter {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ios-popover-exit {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(12px) scale(0.92);
+  }
+}
+
+.animate-ios-popover-enter {
+  transform-origin: bottom right;
+  animation: ios-popover-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-ios-popover-exit {
+  transform-origin: bottom right;
+  animation: ios-popover-exit 160ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+.ios-liquid-glass {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.82) 0%,
+    rgba(244, 245, 248, 0.7) 100%
+  );
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.88);
+  box-shadow:
+    0 8px 30px rgba(0, 0, 0, 0.12),
+    0 1.5px 4px rgba(0, 0, 0, 0.06),
+    inset 0 1px 1px rgba(255, 255, 255, 0.95),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.05);
+}
+
+.dark .ios-liquid-glass {
+  background: linear-gradient(
+    180deg,
+    rgba(46, 48, 54, 0.8) 0%,
+    rgba(26, 27, 31, 0.72) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    0 10px 32px rgba(0, 0, 0, 0.5),
+    0 1.5px 4px rgba(0, 0, 0, 0.35),
+    inset 0 1px 1px rgba(255, 255, 255, 0.2),
+    inset 0 -1px 1px rgba(0, 0, 0, 0.25);
+}
+
+.ios-liquid-glass-active-pill {
+  background: rgba(15, 23, 42, 0.085);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.7),
+    0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.dark .ios-liquid-glass-active-pill {
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.18),
+    0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+@media (max-width: 767px) {
+  body[data-mobile-calendar-dock="true"] .theme-toggle-floating,
+  body[data-mobile-room-dock="true"] .theme-toggle-floating {
+    display: none;
+  }
+}
+
 .skeleton-shimmer {
   background: linear-gradient(
     90deg,
@@ -359,6 +442,8 @@
   .animate-toast-enter,
   .animate-dropdown-enter,
   .animate-dropdown-exit,
+  .animate-ios-popover-enter,
+  .animate-ios-popover-exit,
   .skeleton-shimmer {
     animation: none !important;
   }

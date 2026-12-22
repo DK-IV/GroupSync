@@ -16,7 +16,7 @@ export function ThemeToggle() {
 
   if (!mounted) {
     return (
-      <div className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] h-[38px] sm:h-[34px] w-[82px]" />
+      <div className="theme-toggle-floating fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] h-[38px] sm:h-[34px] w-[82px]" />
     );
   }
 
@@ -26,7 +26,7 @@ export function ThemeToggle() {
     <button
       type="button"
       onClick={() => setTheme(isDark ? "light" : "dark")}
-      className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] z-50 inline-flex items-center gap-gutter-xs min-h-[38px] sm:min-h-0 px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant text-on-surface shadow-sm hover:bg-surface-low transition-colors duration-state-change font-mono text-mono-sm"
+      className="theme-toggle-floating fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] z-50 inline-flex items-center gap-gutter-xs min-h-[38px] sm:min-h-0 px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant text-on-surface shadow-sm hover:bg-surface-low transition-colors duration-state-change font-mono text-mono-sm"
       aria-label="Toggle Theme"
       title="Toggle Light / Dark Theme"
     >

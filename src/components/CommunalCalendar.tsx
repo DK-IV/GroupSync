@@ -21,6 +21,7 @@ import {
   type GoogleCalendarMeta,
 } from "@/components/GoogleCalendarSideView";
 import { AppleCalendarModal } from "@/components/AppleCalendarModal";
+import { MobileCalendarMenu } from "@/components/MobileCalendarMenu";
 import {
   SlotDetailsDrawer,
   type InspectedSlot,
@@ -83,6 +84,27 @@ const DRAG_ACTIVATION_PX = 4;
 const TOUCH_HOLD_MS = 240;
 const TOUCH_SLOP_PX = 10;
 const AUTO_AVAILABLE_NOTE = "Auto-filled Available";
+const MOBILE_VISIBLE_DAYS = 3;
+const MOBILE_MEDIA_QUERY = "(max-width: 767px)";
+
+const subscribeMobileMedia = (onStoreChange: () => void) => {
+  if (typeof window === "undefined") return () => {};
+  const mql = window.matchMedia(MOBILE_MEDIA_QUERY);
+  mql.addEventListener("change", onStoreChange);
+  return () => mql.removeEventListener("change", onStoreChange);
+};
+
+const getIsMobileSnapshot = () =>
+  typeof window !== "undefined" ? window.matchMedia(MOBILE_MEDIA_QUERY).matches : false;
+
+const getIsMobileServerSnapshot = () => false;
+
+const readRoomHeaderHeightPx = () => {
+  if (typeof window === "undefined") return 0;
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue("--room-header-h");
+  const parsed = parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+};
 
 const emptySubscribe = () => () => {};
 const GCAL_SPLIT_PREF_KEY = "groupsync_gcal_split_view";
@@ -297,6 +319,71 @@ export default function CommunalCalendar({
     return nextWeekStart <= e;
   }, [startDate, endDate, currentWeekOffset]);
 
+  const isMobile = useSyncExternalStore(
+    subscribeMobileMedia,
+    getIsMobileSnapshot,
+    getIsMobileServerSnapshot
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.body.dataset.mobileCalendarDock = "true";
+    return () => {
+      delete document.body.dataset.mobileCalendarDock;
+    };
+  }, []);
+
+  const [mobilePageIdx, setMobilePageIdx] = useState(0);
+  const pendingMobilePageEndRef = useRef(false);
+
+  const mobilePageStarts = useMemo(() => {
+    if (days.length <= MOBILE_VISIBLE_DAYS) return [0];
+    const starts: number[] = [];
+    const lastStart = days.length - MOBILE_VISIBLE_DAYS;
+    for (let s = 0; s < lastStart; s += MOBILE_VISIBLE_DAYS) {
+      starts.push(s);
+    }
+    starts.push(lastStart);
+    return starts;
+  }, [days.length]);
+
+  useEffect(() => {
+    if (pendingMobilePageEndRef.current) {
+      pendingMobilePageEndRef.current = false;
+      setMobilePageIdx(Math.max(0, mobilePageStarts.length - 1));
+    } else {
+      setMobilePageIdx((prev) => Math.min(prev, Math.max(0, mobilePageStarts.length - 1)));
+    }
+  }, [currentWeekOffset, mobilePageStarts.length]);
+
+  const safeMobilePageIdx = Math.min(mobilePageIdx, Math.max(0, mobilePageStarts.length - 1));
+  const visibleDays = useMemo(() => {
+    if (!isMobile || days.length <= MOBILE_VISIBLE_DAYS) return days;
+    const start = mobilePageStarts[safeMobilePageIdx] ?? 0;
+    return days.slice(start, start + MOBILE_VISIBLE_DAYS);
+  }, [isMobile, days, mobilePageStarts, safeMobilePageIdx]);
+
+  const canMobilePrevDay = safeMobilePageIdx > 0 || currentWeekOffset > 0;
+  const canMobileNextDay = safeMobilePageIdx < mobilePageStarts.length - 1 || hasNextWeek;
+
+  const handleMobilePrevDays = useCallback(() => {
+    if (safeMobilePageIdx > 0) {
+      setMobilePageIdx(safeMobilePageIdx - 1);
+    } else if (currentWeekOffset > 0) {
+      pendingMobilePageEndRef.current = true;
+      setCurrentWeekOffset((prev) => Math.max(0, prev - 1));
+    }
+  }, [safeMobilePageIdx, currentWeekOffset]);
+
+  const handleMobileNextDays = useCallback(() => {
+    if (safeMobilePageIdx < mobilePageStarts.length - 1) {
+      setMobilePageIdx(safeMobilePageIdx + 1);
+    } else if (hasNextWeek) {
+      setMobilePageIdx(0);
+      setCurrentWeekOffset((prev) => prev + 1);
+    }
+  }, [safeMobilePageIdx, mobilePageStarts.length, hasNextWeek]);
+
   const hours = useMemo(() => Array.from({ length: 24 }, (_, i) => i), []);
 
   // State
@@ -325,8 +412,14 @@ export default function CommunalCalendar({
   } | null>(null);
 
   const gridRef = useRef<HTMLDivElement>(null);
+  const gridBodyRef = useRef<HTMLDivElement>(null);
   const gridHeaderRef = useRef<HTMLDivElement>(null);
   const gcalGridRef = useRef<HTMLDivElement>(null);
+
+  const isGridVerticallyScrollable = useCallback(() => {
+    const grid = gridRef.current;
+    return Boolean(grid && grid.scrollHeight > grid.clientHeight + 1);
+  }, []);
   const syncingScrollSource = useRef<"communal" | "gcal" | null>(null);
   const scrollResetTimerRef = useRef<number | null>(null);
   const ghostRef = useRef<HTMLDivElement | null>(null);
@@ -422,10 +515,10 @@ export default function CommunalCalendar({
   const [agendaEnd, setAgendaEnd] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!loading && gridRef.current) {
+    if (!loading && gridRef.current && isGridVerticallyScrollable()) {
       gridRef.current.scrollTop = 8 * PIXELS_PER_HOUR;
     }
-  }, [loading]);
+  }, [loading, isGridVerticallyScrollable]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1133,8 +1226,59 @@ export default function CommunalCalendar({
       const grid = gridRef.current;
       if (!grid) return 0;
 
-      const gridRect = grid.getBoundingClientRect();
       const headerHeight = gridHeaderRef.current?.offsetHeight ?? 0;
+
+      if (!isGridVerticallyScrollable()) {
+        const roomHeaderHeight = readRoomHeaderHeightPx();
+        const visibleTop = Math.max(roomHeaderHeight + headerHeight, 0);
+        const visibleBottom = window.innerHeight;
+        if (visibleBottom <= visibleTop) return 0;
+
+        const maxScrollY = Math.max(
+          0,
+          document.documentElement.scrollHeight - window.innerHeight
+        );
+        const effectiveEdge = Math.min(AUTO_SCROLL_EDGE_PX, (visibleBottom - visibleTop) * 0.25);
+
+        if (
+          clientY > visibleBottom - effectiveEdge &&
+          (lastMoveDir >= 0 || clientY >= visibleBottom)
+        ) {
+          if (window.scrollY >= maxScrollY - 0.5) return 0;
+          const depth = Math.min(
+            1,
+            (clientY - (visibleBottom - effectiveEdge)) / Math.max(1, effectiveEdge)
+          );
+          const edgeSpeed =
+            AUTO_SCROLL_MIN_PX_PER_SEC +
+            (AUTO_SCROLL_MAX_PX_PER_SEC - AUTO_SCROLL_MIN_PX_PER_SEC) * depth * depth;
+          const outsidePx = Math.max(0, clientY - visibleBottom);
+          const outsideBoost =
+            Math.min(1, outsidePx / AUTO_SCROLL_OUTSIDE_RANGE_PX) *
+            AUTO_SCROLL_OUTSIDE_BOOST_PX_PER_SEC;
+          return edgeSpeed + outsideBoost;
+        }
+
+        if (clientY < visibleTop + effectiveEdge && (lastMoveDir <= 0 || clientY <= visibleTop)) {
+          if (window.scrollY <= 0.5) return 0;
+          const depth = Math.min(
+            1,
+            (visibleTop + effectiveEdge - clientY) / Math.max(1, effectiveEdge)
+          );
+          const edgeSpeed =
+            AUTO_SCROLL_MIN_PX_PER_SEC +
+            (AUTO_SCROLL_MAX_PX_PER_SEC - AUTO_SCROLL_MIN_PX_PER_SEC) * depth * depth;
+          const outsidePx = Math.max(0, visibleTop - clientY);
+          const outsideBoost =
+            Math.min(1, outsidePx / AUTO_SCROLL_OUTSIDE_RANGE_PX) *
+            AUTO_SCROLL_OUTSIDE_BOOST_PX_PER_SEC;
+          return -(edgeSpeed + outsideBoost);
+        }
+
+        return 0;
+      }
+
+      const gridRect = grid.getBoundingClientRect();
       const visibleTop = Math.max(gridRect.top + headerHeight, 0);
       const visibleBottom = Math.min(gridRect.top + grid.clientHeight, window.innerHeight);
 
@@ -1179,7 +1323,7 @@ export default function CommunalCalendar({
 
       return 0;
     },
-    []
+    [isGridVerticallyScrollable]
   );
 
   const ensureAutoScrollLoop = useCallback(() => {
@@ -1217,10 +1361,18 @@ export default function CommunalCalendar({
         autoScrollRemainderRef.current = rawDelta - wholePx;
 
         if (wholePx !== 0) {
-          const prevScrollTop = grid.scrollTop;
-          grid.scrollTop = prevScrollTop + wholePx;
-          if (grid.scrollTop !== prevScrollTop) {
-            updateDragSelection(state.activeCol, state.lastClientY);
+          if (isGridVerticallyScrollable()) {
+            const prevScrollTop = grid.scrollTop;
+            grid.scrollTop = prevScrollTop + wholePx;
+            if (grid.scrollTop !== prevScrollTop) {
+              updateDragSelection(state.activeCol, state.lastClientY);
+            }
+          } else {
+            const prevScrollY = window.scrollY;
+            window.scrollBy(0, wholePx);
+            if (window.scrollY !== prevScrollY) {
+              updateDragSelection(state.activeCol, state.lastClientY);
+            }
           }
         }
       }
@@ -1231,45 +1383,51 @@ export default function CommunalCalendar({
     autoScrollLastTimeRef.current = null;
     autoScrollRemainderRef.current = 0;
     autoScrollRafRef.current = window.requestAnimationFrame(step);
-  }, [computeAutoScrollVelocity, stopAutoScroll, updateDragSelection]);
+  }, [computeAutoScrollVelocity, isGridVerticallyScrollable, stopAutoScroll, updateDragSelection]);
 
-  const ensureGhostElement = useCallback((col: HTMLDivElement, startY: number) => {
-    if (!ghostRef.current) {
-      ghostRef.current = document.createElement("div");
-      ghostRef.current.className = "selection-block";
-      ghostRef.current.style.position = "absolute";
-      ghostRef.current.style.left = "2px";
-      ghostRef.current.style.right = "2px";
-      ghostRef.current.style.background = "rgba(0, 20, 40, 0.14)";
-      ghostRef.current.style.border = "1px solid var(--primary)";
-      ghostRef.current.style.borderRadius = "4px";
-      ghostRef.current.style.padding = "4px 6px";
-      ghostRef.current.style.fontSize = "11px";
-      ghostRef.current.style.fontFamily = "var(--font-mono), monospace";
-      ghostRef.current.style.color = "var(--on-surface)";
-      ghostRef.current.style.fontWeight = "600";
-      ghostRef.current.style.pointerEvents = "none";
-      ghostRef.current.style.zIndex = "10";
+  const ensureGhostElement = useCallback(
+    (col: HTMLDivElement, startY: number) => {
+      if (!ghostRef.current) {
+        ghostRef.current = document.createElement("div");
+        ghostRef.current.className = "selection-block";
+        ghostRef.current.style.position = "absolute";
+        ghostRef.current.style.left = "2px";
+        ghostRef.current.style.right = "2px";
+        ghostRef.current.style.background = "rgba(0, 20, 40, 0.14)";
+        ghostRef.current.style.border = "1px solid var(--primary)";
+        ghostRef.current.style.borderRadius = "4px";
+        ghostRef.current.style.padding = "4px 6px";
+        ghostRef.current.style.fontSize = "11px";
+        ghostRef.current.style.fontFamily = "var(--font-mono), monospace";
+        ghostRef.current.style.color = "var(--on-surface)";
+        ghostRef.current.style.fontWeight = "600";
+        ghostRef.current.style.pointerEvents = "none";
+        ghostRef.current.style.zIndex = "10";
 
-      const labelEl = document.createElement("span");
-      labelEl.style.position = "sticky";
-      labelEl.style.display = "inline-block";
-      labelEl.style.lineHeight = "1.2";
-      labelEl.style.whiteSpace = "nowrap";
-      ghostRef.current.appendChild(labelEl);
-      ghostLabelRef.current = labelEl;
-    }
+        const labelEl = document.createElement("span");
+        labelEl.style.position = "sticky";
+        labelEl.style.display = "inline-block";
+        labelEl.style.lineHeight = "1.2";
+        labelEl.style.whiteSpace = "nowrap";
+        ghostRef.current.appendChild(labelEl);
+        ghostLabelRef.current = labelEl;
+      }
 
-    ghostRef.current.style.boxShadow = "";
-    if (ghostLabelRef.current) {
-      ghostLabelRef.current.style.top = `${(gridHeaderRef.current?.offsetHeight ?? 0) + 4}px`;
-      ghostLabelRef.current.textContent = "";
-    }
-    ghostRef.current.style.display = "block";
-    ghostRef.current.style.top = `${startY}px`;
-    ghostRef.current.style.height = "0px";
-    col.appendChild(ghostRef.current);
-  }, []);
+      ghostRef.current.style.boxShadow = "";
+      if (ghostLabelRef.current) {
+        const stickyOffset = isGridVerticallyScrollable()
+          ? gridHeaderRef.current?.offsetHeight ?? 0
+          : readRoomHeaderHeightPx() + (gridHeaderRef.current?.offsetHeight ?? 0);
+        ghostLabelRef.current.style.top = `${stickyOffset + 4}px`;
+        ghostLabelRef.current.textContent = "";
+      }
+      ghostRef.current.style.display = "block";
+      ghostRef.current.style.top = `${startY}px`;
+      ghostRef.current.style.height = "0px";
+      col.appendChild(ghostRef.current);
+    },
+    [isGridVerticallyScrollable]
+  );
 
   useEffect(() => {
     return () => {
@@ -2377,6 +2535,43 @@ export default function CommunalCalendar({
     }
   };
 
+  const scrollToHour = useCallback(
+    (hour: number) => {
+      const offsetPx = Math.max(0, (hour - 1) * PIXELS_PER_HOUR);
+      if (isGridVerticallyScrollable()) {
+        gridRef.current?.scrollTo({
+          top: offsetPx,
+          behavior: "smooth",
+        });
+      } else if (gridBodyRef.current) {
+        const bodyTopDoc = gridBodyRef.current.getBoundingClientRect().top + window.scrollY;
+        const headerOffset =
+          readRoomHeaderHeightPx() + (gridHeaderRef.current?.offsetHeight ?? 0);
+        const targetY = Math.max(0, bodyTopDoc + offsetPx - headerOffset);
+        window.scrollTo({
+          top: targetY,
+          behavior: "smooth",
+        });
+      }
+    },
+    [isGridVerticallyScrollable]
+  );
+
+  const jumpMobileToDateIso = useCallback(
+    (dateIso: string) => {
+      if (!isMobile || days.length <= MOBILE_VISIBLE_DAYS) return;
+      const dayIdx = days.findIndex((d) => formatObjToIsoDate(d) === dateIso);
+      if (dayIdx === -1) return;
+      const pageIdx = mobilePageStarts.findIndex(
+        (start) => dayIdx >= start && dayIdx < start + MOBILE_VISIBLE_DAYS
+      );
+      if (pageIdx !== -1) {
+        setMobilePageIdx(pageIdx);
+      }
+    },
+    [isMobile, days, mobilePageStarts]
+  );
+
   const handleJumpToToday = () => {
     const todayInTz = getTodayIsoInTimeZone(displayTimeZone);
     if (startDate) {
@@ -2398,13 +2593,12 @@ export default function CommunalCalendar({
       setCurrentWeekOffset(0);
     }
 
+    jumpMobileToDateIso(todayInTz);
+
     const currentHour = getCurrentHourInTimeZone(displayTimeZone);
-    if (gridRef.current) {
-      gridRef.current.scrollTo({
-        top: Math.max(0, (currentHour - 1) * PIXELS_PER_HOUR),
-        behavior: "smooth",
-      });
-    }
+    window.requestAnimationFrame(() => {
+      scrollToHour(currentHour);
+    });
   };
 
   const handleToggleMember = (memberId: string) => {
@@ -2435,6 +2629,13 @@ export default function CommunalCalendar({
     const saved = window.localStorage.getItem(TIME_FORMAT_PREF_KEY);
     if (saved === "12h" || saved === "24h") {
       void Promise.resolve().then(() => setTimeFormat(saved));
+    }
+  }, []);
+
+  const setTimeFormatAndPersist = useCallback((next: TimeFormat) => {
+    setTimeFormat(next);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem(TIME_FORMAT_PREF_KEY, next);
     }
   }, []);
 
@@ -3206,7 +3407,7 @@ export default function CommunalCalendar({
 
     return (
       <div
-        className="day-column flex-1 min-w-0 border-r border-outline-variant last:border-r-0 relative touch-pan-x touch-pan-y calendar-day-column select-none"
+        className="day-column flex-1 min-w-0 border-r border-outline-variant last:border-r-0 relative touch-pan-y md:touch-pan-x md:touch-pan-y calendar-day-column select-none"
         key={dateIso}
         data-date={dateIso}
         onPointerDown={(e) => handlePointerDown(e, dateIso)}
@@ -3547,6 +3748,44 @@ export default function CommunalCalendar({
         ].toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`
       : "";
 
+  const mobileVisibleSpanLabel =
+    visibleDays.length > 0
+      ? visibleDays.length === 1
+        ? visibleDays[0].toLocaleDateString(undefined, {
+            weekday: "short",
+            month: "short",
+            day: "numeric",
+          })
+        : `${visibleDays[0].toLocaleDateString(undefined, {
+            month: "short",
+            day: "numeric",
+          })} – ${visibleDays[visibleDays.length - 1].toLocaleDateString(undefined, {
+            month: "short",
+            day: "numeric",
+          })}`
+      : "";
+
+  const mobileBrushMeta: Record<BlockStatus, { label: string; dotCls: string; pillCls: string }> = {
+    green: {
+      label: "Available",
+      dotCls: "bg-green-500",
+      pillCls:
+        "bg-green-500/15 text-green-950 dark:text-green-100 border-green-600/40 dark:border-green-400/40",
+    },
+    orange: {
+      label: "Maybe",
+      dotCls: "bg-yellow-400",
+      pillCls:
+        "bg-yellow-400/20 text-yellow-950 dark:text-yellow-100 border-yellow-500/50 dark:border-yellow-400/40",
+    },
+    red: {
+      label: "Busy",
+      dotCls: "bg-red-500",
+      pillCls:
+        "bg-red-500/15 text-red-950 dark:text-red-100 border-red-600/40 dark:border-red-400/40",
+    },
+  };
+
   const topDayIso = optimalWindows[0]?.dateIso;
   const isSplitActive = showGoogleSplit;
   const submittedCount = effectiveRoster.filter(
@@ -3558,7 +3797,7 @@ export default function CommunalCalendar({
 
   const controlBarNode = (
     <div className="flex flex-col gap-gutter-sm">
-      <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
+      <div className="hidden md:flex bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex-wrap items-center justify-between gap-gutter-md">
         <div className="flex flex-wrap items-center gap-gutter-sm">
           {isHost && onPermissionModeChange ? (
             <div
@@ -3820,33 +4059,55 @@ export default function CommunalCalendar({
       </div>
     ) : null;
 
-  const gridMinWidthCls = isSplitActive ? "min-w-[520px]" : "min-w-[680px]";
+  const gridMinWidthCls = isSplitActive ? "md:min-w-[520px]" : "md:min-w-[680px]";
 
   const communalGridNode = (
-    <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-hidden">
+    <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-x-clip md:overflow-hidden">
       {/* Header Row: Title, Date Range, Today / < / >, View Toggle, Timezone */}
-      <div className="px-gutter-lg py-gutter-md border-b border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-low">
-        <div className="flex flex-wrap items-center gap-gutter-sm min-w-0">
-          <h2 className="font-headline text-headline-md text-on-surface">
-            GroupSync Calendar
-          </h2>
-          {isSplitActive && (
-            <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm shrink-0">
-              SHARED
+      <div className="px-gutter-md py-gutter-sm md:px-gutter-lg md:py-gutter-md border-b border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-low">
+        <div className="flex flex-wrap items-center justify-between md:justify-start gap-gutter-sm min-w-0 w-full md:w-auto">
+          <div className="flex flex-wrap items-center gap-gutter-sm min-w-0">
+            <h2 className="font-headline text-headline-md text-on-surface">
+              GroupSync Calendar
+            </h2>
+            {isSplitActive && (
+              <span className="inline-flex items-center px-gutter-sm py-0.5 rounded-sm bg-status-open-container text-on-status-open-container font-mono text-mono-sm shrink-0">
+                SHARED
+              </span>
+            )}
+            <span className="md:hidden font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase">
+              {mobileVisibleSpanLabel}
             </span>
-          )}
-          <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase">
-            {dateSpanLabel}
-          </span>
-          {isSaving && (
-            <span className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-surface-variant">
-              <RefreshCw size={12} className="animate-spin" aria-hidden="true" />
-              SAVING...
+            <span className="hidden md:inline font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase">
+              {dateSpanLabel}
+            </span>
+            {isSaving && (
+              <span className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-surface-variant">
+                <RefreshCw size={12} className="animate-spin" aria-hidden="true" />
+                SAVING...
+              </span>
+            )}
+          </div>
+
+          {effectiveCanEdit ? (
+            <span
+              className={`inline-flex md:hidden items-center gap-1.5 px-2 py-0.5 rounded-full border font-mono text-[10px] uppercase shrink-0 ${mobileBrushMeta[activeBrush].pillCls}`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${mobileBrushMeta[activeBrush].dotCls}`}
+                aria-hidden="true"
+              />
+              <span>{mobileBrushMeta[activeBrush].label}</span>
+            </span>
+          ) : (
+            <span className="inline-flex md:hidden items-center gap-1 px-2 py-0.5 rounded-full border border-outline-variant bg-surface-container text-on-surface-variant font-mono text-[10px] uppercase shrink-0">
+              <Lock size={10} aria-hidden="true" />
+              <span>View</span>
             </span>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-gutter-xs">
+        <div className="hidden md:flex flex-wrap items-center gap-gutter-xs">
           {/* Today & Week Navigation */}
           <div className="inline-flex items-center gap-gutter-xs">
             <button
@@ -3945,7 +4206,7 @@ export default function CommunalCalendar({
       </div>
 
       {/* Legend & Member Filter Bar */}
-      <div className="px-gutter-lg py-gutter-sm border-b border-outline-variant bg-surface-lowest flex flex-col gap-gutter-sm">
+      <div className="px-gutter-md py-gutter-xs md:px-gutter-lg md:py-gutter-sm border-b border-outline-variant bg-surface-lowest flex flex-col gap-gutter-sm">
         <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
           {/* Legend */}
           <div className="flex flex-wrap items-center gap-x-gutter-md gap-y-1">
@@ -4079,111 +4340,147 @@ export default function CommunalCalendar({
       </div>
 
       {effectiveCanEdit && (
-        <div className="sm:hidden px-gutter-lg py-gutter-xs border-b border-outline-variant bg-surface-low/60 font-body text-[11px] text-on-surface-variant">
-          Tap or hold &amp; drag to add · Swipe to scroll
+        <div className="md:hidden px-gutter-md py-gutter-xs border-b border-outline-variant bg-surface-low/60 font-body text-[11px] text-on-surface-variant">
+          Tap or hold &amp; drag to add · Tap ‹ › on sides for more days
         </div>
       )}
 
-      {/* Scrollable Matrix Container */}
+      {/* Matrix Container (flows with main page scroll on mobile; inner scroll on md+) */}
       <div
-        className="h-[min(65dvh,540px)] min-h-[380px] sm:h-[540px] overflow-y-auto overflow-x-auto overscroll-contain relative"
+        className="md:h-[540px] md:overflow-y-auto md:overflow-x-auto md:overscroll-contain relative"
         ref={gridRef}
         onScroll={handleCommunalScroll}
       >
-        <div
-          ref={gridHeaderRef}
-          className={`flex sticky top-0 z-10 bg-surface-low border-b border-outline-variant ${gridMinWidthCls}`}
-        >
-          <div className="w-[64px] min-w-[64px] p-gutter-sm border-r border-outline-variant sticky left-0 bg-surface-low z-20 flex items-center justify-center">
-            <span className="font-mono text-mono-sm text-on-surface-variant">
-              {utcOffsetLabel}
-            </span>
-          </div>
-
-          <div className="flex flex-1">
-            {days.map((d) => {
-              const dIso = formatObjToIsoDate(d);
-              const isToday = dIso === todayIso;
-              const isTopDay = topDayIso === dIso && allBlocks.length > 0;
-              return (
-                <div
-                  key={dIso}
-                  className="flex-1 min-w-0 p-gutter-xs sm:p-gutter-sm border-r border-outline-variant last:border-r-0 text-center flex flex-col items-center gap-0.5"
-                >
-                  <div className="inline-flex items-center gap-1 font-label text-label-sm uppercase text-on-surface-variant">
-                    <span>{["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}</span>
-                    {isTopDay && (
-                      <Star
-                        size={11}
-                        className="text-emerald-600 dark:text-emerald-400 fill-emerald-500/30"
-                        aria-label="Best overlap day"
-                      />
-                    )}
-                  </div>
-                  <div
-                    className={`w-7 h-7 rounded-full inline-flex items-center justify-center font-mono text-mono-md tabular-nums ${
-                      isToday
-                        ? "bg-primary text-on-primary font-semibold"
-                        : "text-on-surface"
-                    }`}
-                    aria-label={isToday ? `Today, ${d.toDateString()}` : d.toDateString()}
-                  >
-                    {String(d.getDate()).padStart(2, "0")}
-                  </div>
-                  {viewLayout === "compare" && visibleMembers.length > 0 && (
-                    <div className="w-full flex pt-0.5 border-t border-outline-variant/50 mt-0.5">
-                      {visibleMembers.map((m) => (
-                        <div
-                          key={m.id}
-                          title={m.display_name}
-                          className="flex-1 min-w-0 flex items-center justify-center"
-                        >
-                          <span
-                            className="w-2 h-2 rounded-full"
-                            style={{ backgroundColor: m.color }}
-                            aria-hidden="true"
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Empty filter overlay */}
-        {visibleMembers.length === 0 && (
-          <div className="sticky top-[74px] z-10 flex justify-center pointer-events-none pt-gutter-md">
-            <div className="px-gutter-md py-gutter-xs rounded-full bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant shadow-sm">
-              No members selected — click Select All to view availability
+        <div className="flex md:contents">
+          {/* Left mobile-only LettuceMeet arrow rail */}
+          <div className="flex md:hidden flex-col w-7 shrink-0 bg-surface-lowest pt-[60px] pb-6">
+            <div className="sticky top-[50dvh] -translate-y-1/2 flex items-center justify-center">
+              <button
+                type="button"
+                disabled={!canMobilePrevDay}
+                onClick={handleMobilePrevDays}
+                aria-label="Previous days"
+                className="btn-press w-7 h-12 flex items-center justify-center text-on-surface active:scale-90 disabled:opacity-20 disabled:cursor-not-allowed transition-opacity"
+              >
+                <ChevronLeft size={24} strokeWidth={2.5} aria-hidden="true" />
+              </button>
             </div>
           </div>
-        )}
 
-        <div className={`flex ${gridMinWidthCls}`}>
-          <div className="w-[64px] min-w-[64px] border-r border-outline-variant sticky left-0 bg-surface-lowest z-10">
-            {hours.map((h) => (
-              <div
-                key={h}
-                className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-outline-variant"
-              >
-                {formatHourLabel(h, timeFormat)}
+          <div className="flex-1 min-w-0 md:contents">
+            <div
+              ref={gridHeaderRef}
+              className={`sticky top-[var(--room-header-h,0px)] md:top-0 z-20 bg-surface-low border-b border-outline-variant ${gridMinWidthCls}`}
+            >
+              <div className="flex">
+                <div className="w-[44px] min-w-[44px] md:w-[64px] md:min-w-[64px] p-1 md:p-gutter-sm border-r border-outline-variant md:sticky md:left-0 bg-surface-low z-20 flex items-center justify-center">
+                  <span className="font-mono text-[10px] md:text-mono-sm text-on-surface-variant">
+                    {utcOffsetLabel}
+                  </span>
+                </div>
+
+                <div className="flex flex-1">
+                  {visibleDays.map((d) => {
+                    const dIso = formatObjToIsoDate(d);
+                    const isToday = dIso === todayIso;
+                    const isTopDay = topDayIso === dIso && allBlocks.length > 0;
+                    return (
+                      <div
+                        key={dIso}
+                        className="flex-1 min-w-0 p-gutter-xs sm:p-gutter-sm border-r border-outline-variant last:border-r-0 text-center flex flex-col items-center gap-0.5"
+                      >
+                        <div className="inline-flex items-center gap-1 font-label text-label-sm uppercase text-on-surface-variant">
+                          <span>{["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}</span>
+                          {isTopDay && (
+                            <Star
+                              size={11}
+                              className="text-emerald-600 dark:text-emerald-400 fill-emerald-500/30"
+                              aria-label="Best overlap day"
+                            />
+                          )}
+                        </div>
+                        <div
+                          className={`w-7 h-7 rounded-full inline-flex items-center justify-center font-mono text-mono-md tabular-nums ${
+                            isToday
+                              ? "bg-primary text-on-primary font-semibold"
+                              : "text-on-surface"
+                          }`}
+                          aria-label={isToday ? `Today, ${d.toDateString()}` : d.toDateString()}
+                        >
+                          {String(d.getDate()).padStart(2, "0")}
+                        </div>
+                        {viewLayout === "compare" && visibleMembers.length > 0 && (
+                          <div className="w-full flex pt-0.5 border-t border-outline-variant/50 mt-0.5">
+                            {visibleMembers.map((m) => (
+                              <div
+                                key={m.id}
+                                title={m.display_name}
+                                className="flex-1 min-w-0 flex items-center justify-center"
+                              >
+                                <span
+                                  className="w-2 h-2 rounded-full"
+                                  style={{ backgroundColor: m.color }}
+                                  aria-hidden="true"
+                                />
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
-            ))}
+            </div>
+
+            {/* Empty filter overlay */}
+            {visibleMembers.length === 0 && (
+              <div className="sticky top-[calc(var(--room-header-h,0px)+64px)] md:top-[74px] z-10 flex justify-center pointer-events-none pt-gutter-md">
+                <div className="px-gutter-md py-gutter-xs rounded-full bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant shadow-sm">
+                  No members selected — click Select All to view availability
+                </div>
+              </div>
+            )}
+
+            <div ref={gridBodyRef} className={`flex ${gridMinWidthCls}`}>
+              <div className="w-[44px] min-w-[44px] md:w-[64px] md:min-w-[64px] border-r border-outline-variant md:sticky md:left-0 bg-surface-lowest z-10">
+                {hours.map((h) => (
+                  <div
+                    key={h}
+                    className="h-[60px] pr-1.5 md:pr-gutter-sm pt-1 text-right font-mono text-[10px] md:text-mono-sm text-on-surface-variant tabular-nums border-b border-outline-variant"
+                  >
+                    {formatHourLabel(h, timeFormat)}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex flex-1 relative">
+                {visibleDays.map((d) => {
+                  const dIso = formatObjToIsoDate(d);
+                  const dLabel = d.toLocaleDateString(undefined, {
+                    weekday: "short",
+                    month: "short",
+                    day: "numeric",
+                  });
+                  return renderDayColumn(dIso, dLabel);
+                })}
+              </div>
+            </div>
           </div>
 
-          <div className="flex flex-1 relative">
-            {days.map((d) => {
-              const dIso = formatObjToIsoDate(d);
-              const dLabel = d.toLocaleDateString(undefined, {
-                weekday: "short",
-                month: "short",
-                day: "numeric",
-              });
-              return renderDayColumn(dIso, dLabel);
-            })}
+          {/* Right mobile-only LettuceMeet arrow rail */}
+          <div className="flex md:hidden flex-col w-7 shrink-0 bg-surface-lowest pt-[60px] pb-6">
+            <div className="sticky top-[50dvh] -translate-y-1/2 flex items-center justify-center">
+              <button
+                type="button"
+                disabled={!canMobileNextDay}
+                onClick={handleMobileNextDays}
+                aria-label="Next days"
+                className="btn-press w-7 h-12 flex items-center justify-center text-on-surface active:scale-90 disabled:opacity-20 disabled:cursor-not-allowed transition-opacity"
+              >
+                <ChevronRight size={24} strokeWidth={2.5} aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -4254,12 +4551,10 @@ export default function CommunalCalendar({
             key={`${win.dateIso}-${win.hour}`}
             type="button"
             onClick={() => {
-              if (gridRef.current) {
-                gridRef.current.scrollTo({
-                  top: Math.max(0, (win.hour - 1) * PIXELS_PER_HOUR),
-                  behavior: "smooth",
-                });
-              }
+              jumpMobileToDateIso(win.dateIso);
+              window.requestAnimationFrame(() => {
+                scrollToHour(win.hour);
+              });
             }}
             className={`btn-press text-left rounded-md p-gutter-md flex flex-col gap-gutter-xs border ${
               idx === 0
@@ -4405,7 +4700,7 @@ export default function CommunalCalendar({
   );
 
   return (
-    <div>
+    <div className="pb-24 md:pb-0">
       {isSplitActive ? (
         <div className="flex flex-col gap-gutter-lg">
           {controlBarNode}
@@ -4415,7 +4710,7 @@ export default function CommunalCalendar({
             <GoogleCalendarSideView
               activeSource={sideSource}
               onSourceChange={setSideSource}
-              days={days}
+              days={visibleDays}
               utcOffsetLabel={utcOffsetLabel}
               timeFormat={timeFormat}
               dateSpanLabel={dateSpanLabel}
@@ -4554,7 +4849,7 @@ export default function CommunalCalendar({
         }}
       />
 
-      {/* Floating Submit / Unsubmit button stacked above ThemeToggle */}
+      {/* Floating Submit / Unsubmit button stacked above ThemeToggle (desktop only) */}
       {canEdit &&
         typeof document !== "undefined" &&
         createPortal(
@@ -4567,7 +4862,7 @@ export default function CommunalCalendar({
                 bottom: "calc(max(1.25rem, env(safe-area-inset-bottom)) + 48px)",
                 right: "max(1.25rem, env(safe-area-inset-right))",
               }}
-              className="fixed z-40 btn-press inline-flex items-center gap-gutter-xs min-h-[40px] sm:min-h-0 px-gutter-lg py-gutter-sm rounded bg-green-600 dark:bg-green-600 text-white font-label text-label-lg shadow-lg border border-green-700/40 hover:bg-green-700 disabled:opacity-60"
+              className="fixed z-40 btn-press hidden md:inline-flex items-center gap-gutter-xs min-h-[40px] sm:min-h-0 px-gutter-lg py-gutter-sm rounded bg-green-600 dark:bg-green-600 text-white font-label text-label-lg shadow-lg border border-green-700/40 hover:bg-green-700 disabled:opacity-60"
             >
               {isSubmittingAvailability ? (
                 <RefreshCw size={15} className="animate-spin" aria-hidden="true" />
@@ -4585,7 +4880,7 @@ export default function CommunalCalendar({
                 bottom: "calc(max(1.25rem, env(safe-area-inset-bottom)) + 48px)",
                 right: "max(1.25rem, env(safe-area-inset-right))",
               }}
-              className="fixed z-40 btn-press inline-flex items-center gap-gutter-xs min-h-[40px] sm:min-h-0 px-gutter-lg py-gutter-sm rounded bg-surface-lowest text-on-surface font-label text-label-lg shadow-lg border border-outline hover:bg-surface-low disabled:opacity-60"
+              className="fixed z-40 btn-press hidden md:inline-flex items-center gap-gutter-xs min-h-[40px] sm:min-h-0 px-gutter-lg py-gutter-sm rounded bg-surface-lowest text-on-surface font-label text-label-lg shadow-lg border border-outline hover:bg-surface-low disabled:opacity-60"
             >
               {isUnsubmitting ? (
                 <RefreshCw size={15} className="animate-spin" aria-hidden="true" />
@@ -4597,6 +4892,47 @@ export default function CommunalCalendar({
           ),
           document.body
         )}
+
+      {/* Mobile Bottom-Right Menu & Action Dock (md:hidden) */}
+      <MobileCalendarMenu
+        isHost={isHost}
+        canEdit={canEdit}
+        effectiveCanEdit={effectiveCanEdit}
+        roomPermission={roomPermission}
+        onPermissionModeChange={onPermissionModeChange}
+        activeBrush={activeBrush}
+        onSelectBrush={setActiveBrush}
+        onAddBlock={() =>
+          initModalNew(defaultModalDate, defaultStartHour * 60, (defaultStartHour + 1) * 60)
+        }
+        undoCount={undoStack.length}
+        lastUndoLabel={undoStack.length > 0 ? undoStack[undoStack.length - 1].label : undefined}
+        isUndoing={isUndoing}
+        isSaving={isSaving}
+        onUndo={() => void handleUndoCalendar()}
+        onOpenAppleModal={() => setAppleModalOpen(true)}
+        isSyncingGoogle={isSyncingGoogle}
+        onSyncGoogle={handleSyncGoogleCalendarClick}
+        showGoogleSplit={showGoogleSplit}
+        onToggleGoogleSplit={toggleGoogleSplitView}
+        dateSpanLabel={dateSpanLabel}
+        canPrevWeek={currentWeekOffset > 0}
+        canNextWeek={hasNextWeek}
+        onJumpToToday={handleJumpToToday}
+        onPrevWeek={() => setCurrentWeekOffset((prev) => Math.max(0, prev - 1))}
+        onNextWeek={() => setCurrentWeekOffset((prev) => prev + 1)}
+        viewLayout={viewLayout}
+        onChangeViewLayout={setViewLayout}
+        displayTimeZone={displayTimeZone}
+        timeZoneOptions={timeZoneOptions}
+        onChangeTimeZone={setCustomTimeZone}
+        timeFormat={timeFormat}
+        onSetTimeFormat={setTimeFormatAndPersist}
+        isSubmittingAvailability={isSubmittingAvailability}
+        isUnsubmitting={isUnsubmitting}
+        onSubmitAvailability={handleSubmitAvailability}
+        onUnsubmitAvailability={handleUnsubmitAvailability}
+      />
 
       {/* Read-Only Slot Details Drawer (View Mode) */}
       <SlotDetailsDrawer
