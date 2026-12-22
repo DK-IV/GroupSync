@@ -8,6 +8,7 @@ import {
   useCallback,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
 import { supabase } from "@/utils/supabase";
 import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
@@ -20,8 +21,26 @@ import {
   type GoogleCalendarMeta,
 } from "@/components/GoogleCalendarSideView";
 import { AppleCalendarModal } from "@/components/AppleCalendarModal";
+import {
+  SlotDetailsDrawer,
+  type InspectedSlot,
+  type SlotMemberEntry,
+} from "@/components/SlotDetailsDrawer";
 import { buildIcsEvent, downloadIcsFile, parseIcsEvents } from "@/utils/icsCalendar";
-import type { BlockStatus, PermissionLevel } from "@/types/groupsync";
+import {
+  CURATED_TIMEZONES,
+  buildAutoFillAvailableIntervals,
+  formatSubmittedTimestamp,
+  formatTimeRange,
+  getConsensusSlotBackground,
+  getCurrentHourInTimeZone,
+  getMemberColor,
+  getTimeZoneOffsetLabel,
+  getTodayIsoInTimeZone,
+  getZonedDayBoundsMs,
+  zonedDateTimeToUtcIso,
+} from "@/utils/calendarTime";
+import type { AvailabilityStatus, BlockStatus, PermissionLevel } from "@/types/groupsync";
 import {
   Calendar,
   Columns2,
@@ -36,12 +55,29 @@ import {
   AlertCircle,
   CloudOff,
   Info,
+  CheckCircle2,
+  Ban,
+  Globe,
+  Pencil,
+  Users,
+  LayoutGrid,
+  Star,
+  Check,
+  RotateCcw,
 } from "lucide-react";
 
 const PIXELS_PER_HOUR = 60;
 const PIXELS_PER_MIN = PIXELS_PER_HOUR / 60;
 const SNAP_MINS = 15;
 const SNAP_PIXELS = SNAP_MINS * PIXELS_PER_MIN;
+const AUTO_SCROLL_EDGE_PX = 56;
+const AUTO_SCROLL_MIN_PX_PER_SEC = 140;
+const AUTO_SCROLL_MAX_PX_PER_SEC = 680;
+const AUTO_SCROLL_OUTSIDE_BOOST_PX_PER_SEC = 220;
+const AUTO_SCROLL_OUTSIDE_RANGE_PX = 80;
+const DRAG_ACTIVATION_PX = 4;
+const TOUCH_HOLD_MS = 240;
+const TOUCH_SLOP_PX = 10;
 
 const emptySubscribe = () => () => {};
 const GCAL_SPLIT_PREF_KEY = "groupsync_gcal_split_view";
@@ -74,18 +110,6 @@ const formatObjToIsoDate = (d: Date) => {
   return new Date(d.getTime() - tz).toISOString().slice(0, 10);
 };
 
-const formatTimeRange = (startMins: number, endMins: number) => {
-  const parse = (m: number) => {
-    const clamped = Math.max(0, Math.min(1440, m));
-    const h = Math.floor(clamped / 60)
-      .toString()
-      .padStart(2, "0");
-    const min = (clamped % 60).toString().padStart(2, "0");
-    return `${h}:${min}`;
-  };
-  return `${parse(startMins)} – ${parse(endMins)}`;
-};
-
 const formatHour12 = (hour24: number) => {
   const suffix = hour24 >= 12 ? "PM" : "AM";
   const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
@@ -115,12 +139,21 @@ type RosterMember = {
   user_id: string | null;
   display_name: string;
   is_guest: boolean;
+  availability_status: AvailabilityStatus;
+  availability_submitted_at: string | null;
+  color: string;
 };
 
-type BlockMap = Record<
-  BlockStatus,
-  { names: Set<string>; isLocal: boolean; localId?: string; localNote?: string }
->;
+type SlotTier = "all_free" | "partial" | "busy" | "empty";
+
+type ConsensusSlotData = {
+  tier: SlotTier;
+  available: SlotMemberEntry[];
+  maybe: SlotMemberEntry[];
+  busy: SlotMemberEntry[];
+  unset: SlotMemberEntry[];
+  localBlock: RawBlock | null;
+};
 
 type GoogleCalendarEvent = {
   id: string;
@@ -162,15 +195,25 @@ export default function CommunalCalendar({
   const [activeBrush, setActiveBrush] = useState<BlockStatus>("green");
   const [dismissedEmptyHint, setDismissedEmptyHint] = useState(false);
 
-  const utcOffsetLabel = useSyncExternalStore(
-    emptySubscribe,
-    () => {
-      const offsetMins = -new Date().getTimezoneOffset();
-      const hrs = Math.trunc(offsetMins / 60);
-      return `UTC${hrs >= 0 ? `+${hrs}` : hrs}`;
-    },
-    () => "UTC"
-  );
+  // View vs Edit separation & UI controls
+  const [viewLayout, setViewLayout] = useState<"consensus" | "compare">("consensus");
+  const [isEditMode, setIsEditMode] = useState(true);
+  const [isSubmittingAvailability, setIsSubmittingAvailability] = useState(false);
+  const [isUnsubmitting, setIsUnsubmitting] = useState(false);
+  const [liveEditingIds, setLiveEditingIds] = useState<Set<string>>(() => new Set());
+  const [submitBanner, setSubmitBanner] = useState<string | null>(null);
+  const [localSubmittedAt, setLocalSubmittedAt] = useState<string | null>(null);
+  const [selectedMemberIds, setSelectedMemberIds] = useState<string[] | null>(null);
+  const [inspectedSlot, setInspectedSlot] = useState<InspectedSlot | null>(null);
+  const [selectedSlotKey, setSelectedSlotKey] = useState<string | null>(null);
+  const [customTimeZone, setCustomTimeZone] = useState<string | null>(null);
+
+  const submittedPrefKey = `groupsync_submitted_${eventId}_${participantId}`;
+  const hasInitializedModeRef = useRef(false);
+  const hasSubmittedColumnRef = useRef(true);
+  const presenceChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
+  const isEditingRef = useRef(false);
+  const effectiveCanEdit = canEdit && isEditMode;
 
   // Generate Days limit 7
   const days = useMemo(() => {
@@ -273,11 +316,61 @@ export default function CommunalCalendar({
   } | null>(null);
 
   const gridRef = useRef<HTMLDivElement>(null);
+  const gridHeaderRef = useRef<HTMLDivElement>(null);
   const gcalGridRef = useRef<HTMLDivElement>(null);
   const syncingScrollSource = useRef<"communal" | "gcal" | null>(null);
   const scrollResetTimerRef = useRef<number | null>(null);
   const ghostRef = useRef<HTMLDivElement | null>(null);
-  const dragState = useRef({ isDragging: false, startY: 0, currentY: 0, date: "" });
+  const ghostLabelRef = useRef<HTMLSpanElement | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const autoScrollLastTimeRef = useRef<number | null>(null);
+  const autoScrollRemainderRef = useRef<number>(0);
+  const dragState = useRef<{
+    isDragging: boolean;
+    startY: number;
+    currentY: number;
+    date: string;
+    startClientY: number;
+    lastClientY: number;
+    lastMoveDir: -1 | 0 | 1;
+    hasDragged: boolean;
+    activeCol: HTMLDivElement | null;
+    pointerId: number | null;
+  }>({
+    isDragging: false,
+    startY: 0,
+    currentY: 0,
+    date: "",
+    startClientY: 0,
+    lastClientY: 0,
+    lastMoveDir: 0,
+    hasDragged: false,
+    activeCol: null,
+    pointerId: null,
+  });
+  const canEditRef = useRef(canEdit);
+  const initModalNewRef = useRef<(dateStr: string, startMins: number, endMins: number) => void>(
+    () => {}
+  );
+  const touchState = useRef<{
+    phase: "idle" | "pending" | "dragging" | "scrolling";
+    touchId: number | null;
+    startClientX: number;
+    startClientY: number;
+    startY: number;
+    date: string;
+    col: HTMLDivElement | null;
+    holdTimer: number | null;
+  }>({
+    phase: "idle",
+    touchId: null,
+    startClientX: 0,
+    startClientY: 0,
+    startY: 0,
+    date: "",
+    col: null,
+    holdTimer: null,
+  });
 
   // Side-by-Side Private Calendar View state (Google, iCloud CalDAV, .ics)
   const [isGoogleLinked, setIsGoogleLinked] = useState(false);
@@ -657,6 +750,19 @@ export default function CommunalCalendar({
     () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
     () => "UTC"
   );
+  const displayTimeZone = customTimeZone || browserTimeZone;
+  const utcOffsetLabel = useMemo(
+    () => getTimeZoneOffsetLabel(displayTimeZone),
+    [displayTimeZone]
+  );
+  const timeZoneOptions = useMemo(() => {
+    const exists = CURATED_TIMEZONES.some((tz) => tz.value === browserTimeZone);
+    if (exists) return CURATED_TIMEZONES;
+    return [
+      { value: browserTimeZone, label: `Local (${browserTimeZone.replace(/_/g, " ")})` },
+      ...CURATED_TIMEZONES,
+    ];
+  }, [browserTimeZone]);
 
   const weekRangeIso = useMemo(() => {
     const fetchStart = new Date(days[0]);
@@ -980,7 +1086,440 @@ export default function CommunalCalendar({
     }
   }, [showGoogleSplit, gcalViewLoading]);
 
+  const updateDragSelection = useCallback((col: HTMLDivElement, clientY: number) => {
+    if (!ghostRef.current) return;
+
+    const rect = col.getBoundingClientRect();
+    const dropY = Math.max(0, Math.min(1440, clientY - rect.top));
+
+    dragState.current.currentY = Math.max(
+      0,
+      Math.min(1440, Math.round(dropY / SNAP_PIXELS) * SNAP_PIXELS)
+    );
+
+    const top = Math.min(dragState.current.startY, dragState.current.currentY);
+    const height = Math.abs(dragState.current.currentY - dragState.current.startY);
+
+    ghostRef.current.style.top = `${top}px`;
+    ghostRef.current.style.height = `${height}px`;
+    const rangeText = formatTimeRange(top, top + height);
+    if (ghostLabelRef.current) {
+      ghostLabelRef.current.textContent = rangeText;
+    } else {
+      ghostRef.current.textContent = rangeText;
+    }
+  }, []);
+
+  const stopAutoScroll = useCallback(() => {
+    if (autoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+    autoScrollLastTimeRef.current = null;
+    autoScrollRemainderRef.current = 0;
+  }, []);
+
+  const computeAutoScrollVelocity = useCallback(
+    (clientY: number, lastMoveDir: -1 | 0 | 1): number => {
+      const grid = gridRef.current;
+      if (!grid) return 0;
+
+      const gridRect = grid.getBoundingClientRect();
+      const headerHeight = gridHeaderRef.current?.offsetHeight ?? 0;
+      const visibleTop = Math.max(gridRect.top + headerHeight, 0);
+      const visibleBottom = Math.min(gridRect.top + grid.clientHeight, window.innerHeight);
+
+      if (visibleBottom <= visibleTop) return 0;
+
+      const effectiveEdge = Math.min(AUTO_SCROLL_EDGE_PX, (visibleBottom - visibleTop) * 0.25);
+
+      if (
+        clientY > visibleBottom - effectiveEdge &&
+        (lastMoveDir >= 0 || clientY >= visibleBottom)
+      ) {
+        if (grid.scrollTop >= grid.scrollHeight - grid.clientHeight - 0.5) return 0;
+        const depth = Math.min(
+          1,
+          (clientY - (visibleBottom - effectiveEdge)) / Math.max(1, effectiveEdge)
+        );
+        const edgeSpeed =
+          AUTO_SCROLL_MIN_PX_PER_SEC +
+          (AUTO_SCROLL_MAX_PX_PER_SEC - AUTO_SCROLL_MIN_PX_PER_SEC) * depth * depth;
+        const outsidePx = Math.max(0, clientY - visibleBottom);
+        const outsideBoost =
+          Math.min(1, outsidePx / AUTO_SCROLL_OUTSIDE_RANGE_PX) *
+          AUTO_SCROLL_OUTSIDE_BOOST_PX_PER_SEC;
+        return edgeSpeed + outsideBoost;
+      }
+
+      if (clientY < visibleTop + effectiveEdge && (lastMoveDir <= 0 || clientY <= visibleTop)) {
+        if (grid.scrollTop <= 0.5) return 0;
+        const depth = Math.min(
+          1,
+          (visibleTop + effectiveEdge - clientY) / Math.max(1, effectiveEdge)
+        );
+        const edgeSpeed =
+          AUTO_SCROLL_MIN_PX_PER_SEC +
+          (AUTO_SCROLL_MAX_PX_PER_SEC - AUTO_SCROLL_MIN_PX_PER_SEC) * depth * depth;
+        const outsidePx = Math.max(0, visibleTop - clientY);
+        const outsideBoost =
+          Math.min(1, outsidePx / AUTO_SCROLL_OUTSIDE_RANGE_PX) *
+          AUTO_SCROLL_OUTSIDE_BOOST_PX_PER_SEC;
+        return -(edgeSpeed + outsideBoost);
+      }
+
+      return 0;
+    },
+    []
+  );
+
+  const ensureAutoScrollLoop = useCallback(() => {
+    if (autoScrollRafRef.current !== null) return;
+
+    const step = (now: number) => {
+      const state = dragState.current;
+      const grid = gridRef.current;
+
+      if (!state.isDragging || !state.hasDragged || !state.activeCol || !grid) {
+        stopAutoScroll();
+        return;
+      }
+
+      const velocity = computeAutoScrollVelocity(state.lastClientY, state.lastMoveDir);
+      if (velocity === 0) {
+        stopAutoScroll();
+        return;
+      }
+
+      const lastTime = autoScrollLastTimeRef.current;
+      const dtSeconds =
+        lastTime === null ? 0 : Math.min(0.064, Math.max(0, (now - lastTime) / 1000));
+      autoScrollLastTimeRef.current = now;
+
+      if (dtSeconds > 0) {
+        if (
+          autoScrollRemainderRef.current !== 0 &&
+          Math.sign(autoScrollRemainderRef.current) !== Math.sign(velocity)
+        ) {
+          autoScrollRemainderRef.current = 0;
+        }
+        const rawDelta = velocity * dtSeconds + autoScrollRemainderRef.current;
+        const wholePx = rawDelta >= 0 ? Math.floor(rawDelta) : Math.ceil(rawDelta);
+        autoScrollRemainderRef.current = rawDelta - wholePx;
+
+        if (wholePx !== 0) {
+          const prevScrollTop = grid.scrollTop;
+          grid.scrollTop = prevScrollTop + wholePx;
+          if (grid.scrollTop !== prevScrollTop) {
+            updateDragSelection(state.activeCol, state.lastClientY);
+          }
+        }
+      }
+
+      autoScrollRafRef.current = window.requestAnimationFrame(step);
+    };
+
+    autoScrollLastTimeRef.current = null;
+    autoScrollRemainderRef.current = 0;
+    autoScrollRafRef.current = window.requestAnimationFrame(step);
+  }, [computeAutoScrollVelocity, stopAutoScroll, updateDragSelection]);
+
+  const ensureGhostElement = useCallback((col: HTMLDivElement, startY: number) => {
+    if (!ghostRef.current) {
+      ghostRef.current = document.createElement("div");
+      ghostRef.current.className = "selection-block";
+      ghostRef.current.style.position = "absolute";
+      ghostRef.current.style.left = "2px";
+      ghostRef.current.style.right = "2px";
+      ghostRef.current.style.background = "rgba(0, 20, 40, 0.14)";
+      ghostRef.current.style.border = "1px solid var(--primary)";
+      ghostRef.current.style.borderRadius = "4px";
+      ghostRef.current.style.padding = "4px 6px";
+      ghostRef.current.style.fontSize = "11px";
+      ghostRef.current.style.fontFamily = "var(--font-mono), monospace";
+      ghostRef.current.style.color = "var(--on-surface)";
+      ghostRef.current.style.fontWeight = "600";
+      ghostRef.current.style.pointerEvents = "none";
+      ghostRef.current.style.zIndex = "10";
+
+      const labelEl = document.createElement("span");
+      labelEl.style.position = "sticky";
+      labelEl.style.display = "inline-block";
+      labelEl.style.lineHeight = "1.2";
+      labelEl.style.whiteSpace = "nowrap";
+      ghostRef.current.appendChild(labelEl);
+      ghostLabelRef.current = labelEl;
+    }
+
+    ghostRef.current.style.boxShadow = "";
+    if (ghostLabelRef.current) {
+      ghostLabelRef.current.style.top = `${(gridHeaderRef.current?.offsetHeight ?? 0) + 4}px`;
+      ghostLabelRef.current.textContent = "";
+    }
+    ghostRef.current.style.display = "block";
+    ghostRef.current.style.top = `${startY}px`;
+    ghostRef.current.style.height = "0px";
+    col.appendChild(ghostRef.current);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopAutoScroll();
+    };
+  }, [stopAutoScroll]);
+
+  useEffect(() => {
+    const grid = gridRef.current;
+    if (!grid) return;
+
+    const clearHoldTimer = () => {
+      if (touchState.current.holdTimer !== null) {
+        window.clearTimeout(touchState.current.holdTimer);
+        touchState.current.holdTimer = null;
+      }
+    };
+
+    const resetTouchState = () => {
+      clearHoldTimer();
+      touchState.current.phase = "idle";
+      touchState.current.touchId = null;
+      touchState.current.col = null;
+      touchState.current.date = "";
+    };
+
+    const cancelTouchDrag = () => {
+      const wasDragging = touchState.current.phase === "dragging";
+      resetTouchState();
+      if (wasDragging) {
+        stopAutoScroll();
+        dragState.current.isDragging = false;
+        dragState.current.activeCol = null;
+        dragState.current.pointerId = null;
+        dragState.current.hasDragged = false;
+        dragState.current.lastMoveDir = 0;
+        if (ghostRef.current) {
+          ghostRef.current.style.boxShadow = "";
+          ghostRef.current.style.display = "none";
+        }
+      }
+    };
+
+    const findTouchById = (list: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (!canEditRef.current) return;
+      if (e.touches.length !== 1) {
+        cancelTouchDrag();
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      if (!target || target.closest(".event-piece")) return;
+
+      const col = target.closest(".day-column") as HTMLDivElement | null;
+      const dateStr = col?.dataset.date;
+      if (!col || !dateStr) return;
+
+      const touch = e.touches[0];
+      const rect = col.getBoundingClientRect();
+      const dropY = Math.max(0, Math.min(1440, touch.clientY - rect.top));
+      const startY = Math.floor(dropY / SNAP_PIXELS) * SNAP_PIXELS;
+
+      clearHoldTimer();
+      touchState.current = {
+        phase: "pending",
+        touchId: touch.identifier,
+        startClientX: touch.clientX,
+        startClientY: touch.clientY,
+        startY,
+        date: dateStr,
+        col,
+        holdTimer: window.setTimeout(() => {
+          const ts = touchState.current;
+          if (ts.phase !== "pending" || !ts.col) return;
+          ts.phase = "dragging";
+          ts.holdTimer = null;
+
+          const initialEndY = Math.min(1440, ts.startY + SNAP_PIXELS * 2);
+          dragState.current = {
+            isDragging: true,
+            startY: ts.startY,
+            currentY: initialEndY,
+            date: ts.date,
+            startClientY: ts.startClientY,
+            lastClientY: ts.startClientY,
+            lastMoveDir: 0,
+            hasDragged: true,
+            activeCol: ts.col,
+            pointerId: null,
+          };
+
+          ensureGhostElement(ts.col, ts.startY);
+          if (ghostRef.current) {
+            ghostRef.current.style.boxShadow = "0 0 0 2px var(--primary)";
+            ghostRef.current.style.height = `${initialEndY - ts.startY}px`;
+          }
+          const rangeText = formatTimeRange(ts.startY, initialEndY);
+          if (ghostLabelRef.current) {
+            ghostLabelRef.current.textContent = rangeText;
+          } else if (ghostRef.current) {
+            ghostRef.current.textContent = rangeText;
+          }
+
+          try {
+            navigator.vibrate?.(15);
+          } catch {
+            // Ignore vibration errors on unsupported browsers
+          }
+        }, TOUCH_HOLD_MS),
+      };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const ts = touchState.current;
+      if (ts.phase === "idle" || ts.phase === "scrolling") return;
+
+      if (e.touches.length > 1) {
+        cancelTouchDrag();
+        return;
+      }
+
+      if (ts.touchId === null) return;
+      const touch = findTouchById(e.touches, ts.touchId);
+      if (!touch) return;
+
+      if (ts.phase === "pending") {
+        const dx = touch.clientX - ts.startClientX;
+        const dy = touch.clientY - ts.startClientY;
+        if (Math.hypot(dx, dy) > TOUCH_SLOP_PX) {
+          clearHoldTimer();
+          ts.phase = "scrolling";
+        }
+        return;
+      }
+
+      if (ts.phase === "dragging" && ts.col) {
+        if (e.cancelable) e.preventDefault();
+        const deltaY = touch.clientY - dragState.current.lastClientY;
+        if (Math.abs(deltaY) >= 1) {
+          dragState.current.lastMoveDir = deltaY > 0 ? 1 : -1;
+        }
+        dragState.current.lastClientY = touch.clientY;
+        updateDragSelection(ts.col, touch.clientY);
+
+        const velocity = computeAutoScrollVelocity(touch.clientY, dragState.current.lastMoveDir);
+        if (velocity !== 0) {
+          ensureAutoScrollLoop();
+        } else {
+          stopAutoScroll();
+        }
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const ts = touchState.current;
+      if (ts.phase === "idle") return;
+      if (ts.touchId !== null && !findTouchById(e.changedTouches, ts.touchId)) return;
+
+      clearHoldTimer();
+
+      if (ts.phase === "scrolling") {
+        resetTouchState();
+        return;
+      }
+
+      if (ts.phase === "pending" && ts.col) {
+        if (e.cancelable) e.preventDefault();
+        const top = ts.startY;
+        const height = Math.min(PIXELS_PER_HOUR, 1440 - top);
+        const dateStr = ts.date;
+        ensureGhostElement(ts.col, top);
+        if (ghostRef.current) {
+          ghostRef.current.style.height = `${height}px`;
+        }
+        const rangeText = formatTimeRange(top, top + height);
+        if (ghostLabelRef.current) {
+          ghostLabelRef.current.textContent = rangeText;
+        } else if (ghostRef.current) {
+          ghostRef.current.textContent = rangeText;
+        }
+        resetTouchState();
+        initModalNewRef.current(dateStr, top, top + height);
+        return;
+      }
+
+      if (ts.phase === "dragging") {
+        if (e.cancelable) e.preventDefault();
+        stopAutoScroll();
+        dragState.current.isDragging = false;
+        dragState.current.activeCol = null;
+        dragState.current.pointerId = null;
+
+        const top = Math.min(dragState.current.startY, dragState.current.currentY);
+        let height = Math.abs(dragState.current.currentY - dragState.current.startY);
+        if (height === 0) {
+          height = Math.min(PIXELS_PER_HOUR, 1440 - top);
+          if (ghostRef.current) ghostRef.current.style.height = `${height}px`;
+        }
+        if (ghostRef.current) {
+          ghostRef.current.style.boxShadow = "";
+        }
+        const rangeText = formatTimeRange(top, top + height);
+        if (ghostLabelRef.current) {
+          ghostLabelRef.current.textContent = rangeText;
+        } else if (ghostRef.current) {
+          ghostRef.current.textContent = rangeText;
+        }
+
+        const dateStr = dragState.current.date;
+        resetTouchState();
+        initModalNewRef.current(dateStr, top, top + height);
+      }
+    };
+
+    const onTouchCancel = () => {
+      cancelTouchDrag();
+    };
+
+    const onContextMenu = (e: Event) => {
+      if (touchState.current.phase === "pending" || touchState.current.phase === "dragging") {
+        e.preventDefault();
+      }
+    };
+
+    grid.addEventListener("touchstart", onTouchStart, { passive: true });
+    grid.addEventListener("touchmove", onTouchMove, { passive: false });
+    grid.addEventListener("touchend", onTouchEnd);
+    grid.addEventListener("touchcancel", onTouchCancel);
+    grid.addEventListener("contextmenu", onContextMenu);
+
+    return () => {
+      cancelTouchDrag();
+      grid.removeEventListener("touchstart", onTouchStart);
+      grid.removeEventListener("touchmove", onTouchMove);
+      grid.removeEventListener("touchend", onTouchEnd);
+      grid.removeEventListener("touchcancel", onTouchCancel);
+      grid.removeEventListener("contextmenu", onContextMenu);
+    };
+  }, [
+    loading,
+    showGoogleSplit,
+    computeAutoScrollVelocity,
+    ensureAutoScrollLoop,
+    ensureGhostElement,
+    stopAutoScroll,
+    updateDragSelection,
+  ]);
+
   const handleCommunalScroll = useCallback(() => {
+    if (dragState.current.isDragging && dragState.current.activeCol) {
+      updateDragSelection(dragState.current.activeCol, dragState.current.lastClientY);
+    }
     if (!showGoogleSplit) return;
     if (syncingScrollSource.current === "gcal") return;
     const source = gridRef.current;
@@ -998,7 +1537,7 @@ export default function CommunalCalendar({
       syncingScrollSource.current = null;
       scrollResetTimerRef.current = null;
     }, 40);
-  }, [showGoogleSplit]);
+  }, [showGoogleSplit, updateDragSelection]);
 
   const handleGcalScroll = useCallback(() => {
     if (!showGoogleSplit) return;
@@ -1034,28 +1573,95 @@ export default function CommunalCalendar({
         setAgendaEnd(evData.agenda_end_time || "");
       }
 
-      const { data: rosterData } = await supabase
-        .from("participants")
-        .select("id, user_id, guest_name, users(display_name)")
-        .eq("event_id", eventId)
-        .order("joined_at", { ascending: true });
+      type RosterQueryRow = {
+        id: string;
+        user_id: string | null;
+        guest_name: string | null;
+        availability_status?: string | null;
+        availability_submitted_at?: string | null;
+        users: { display_name?: string } | { display_name?: string }[] | null;
+      };
+
+      const loadRosterWithoutSubmitted = async (): Promise<RosterQueryRow[] | null> => {
+        const fallbackRes = await supabase
+          .from("participants")
+          .select("id, user_id, guest_name, users(display_name)")
+          .eq("event_id", eventId)
+          .order("joined_at", { ascending: true });
+        return fallbackRes.data as RosterQueryRow[] | null;
+      };
+
+      let rosterData: RosterQueryRow[] | null = null;
+      if (hasSubmittedColumnRef.current) {
+        const res = await supabase
+          .from("participants")
+          .select(
+            "id, user_id, guest_name, availability_status, availability_submitted_at, users(display_name)"
+          )
+          .eq("event_id", eventId)
+          .order("joined_at", { ascending: true });
+        if (
+          res.error &&
+          (res.error.code === "42703" ||
+            (res.error.message || "").toLowerCase().includes("availability_submitted_at") ||
+            (res.error.message || "").toLowerCase().includes("availability_status"))
+        ) {
+          hasSubmittedColumnRef.current = false;
+          rosterData = await loadRosterWithoutSubmitted();
+        } else {
+          rosterData = res.data as RosterQueryRow[] | null;
+        }
+      } else {
+        rosterData = await loadRosterWithoutSubmitted();
+      }
+
+      let savedLocalSub: string | null = null;
+      if (typeof window !== "undefined") {
+        savedLocalSub = window.localStorage.getItem(submittedPrefKey);
+      }
 
       let myName = "You";
       if (rosterData) {
-        const mappedRoster: RosterMember[] = rosterData.map((r) => {
-          const u = r.users as { display_name?: string } | { display_name?: string }[] | null;
+        const mappedRoster: RosterMember[] = rosterData.map((r, idx) => {
+          const u = r.users;
           const uName = Array.isArray(u) ? u[0]?.display_name : u?.display_name;
           const name = uName || r.guest_name || "Participant";
           if (r.id === participantId) myName = name;
+          const submittedAt =
+            r.availability_submitted_at ??
+            (r.id === participantId ? savedLocalSub : null) ??
+            null;
+          const rawStatus = r.availability_status;
+          const availabilityStatus: AvailabilityStatus =
+            rawStatus === "submitted" || rawStatus === "editing" || rawStatus === "not_submitted"
+              ? rawStatus
+              : submittedAt
+              ? "submitted"
+              : "not_submitted";
           return {
             id: r.id,
             user_id: r.user_id,
             display_name: name,
             is_guest: Boolean(r.guest_name),
+            availability_status: availabilityStatus,
+            availability_submitted_at: submittedAt,
+            color: getMemberColor(idx),
           };
         });
         setRoster(mappedRoster);
         setLocalUserName(`${myName} (You)`);
+        const myRow = mappedRoster.find((m) => m.id === participantId);
+        const mySubmittedAt = myRow?.availability_submitted_at || savedLocalSub || null;
+        const myIsSubmitted =
+          myRow?.availability_status === "submitted" || Boolean(mySubmittedAt);
+        setLocalSubmittedAt(mySubmittedAt);
+        if (!hasInitializedModeRef.current) {
+          hasInitializedModeRef.current = true;
+          setIsEditMode(Boolean(canEdit && !myIsSubmitted));
+        }
+      } else if (!hasInitializedModeRef.current) {
+        hasInitializedModeRef.current = true;
+        setIsEditMode(Boolean(canEdit && !savedLocalSub));
       }
 
       const { data: blocks, error: blocksErr } = await supabase
@@ -1097,7 +1703,7 @@ export default function CommunalCalendar({
     } finally {
       setLoading(false);
     }
-  }, [eventId, participantId, toast]);
+  }, [eventId, participantId, toast, canEdit, submittedPrefKey]);
 
   useEffect(() => {
     void Promise.resolve().then(() => fetchCalendarData());
@@ -1132,6 +1738,56 @@ export default function CommunalCalendar({
     };
   }, [eventId, fetchCalendarData, participantName]);
 
+  // Live Presence channel to show who is currently editing availability
+  useEffect(() => {
+    isEditingRef.current = effectiveCanEdit;
+    if (presenceChannelRef.current) {
+      void presenceChannelRef.current.track({
+        participant_id: participantId,
+        is_editing: effectiveCanEdit,
+      });
+    }
+  }, [effectiveCanEdit, participantId]);
+
+  useEffect(() => {
+    const presenceChannel = supabase.channel(`calendar-presence-${eventId}`, {
+      config: { presence: { key: participantId } },
+    });
+    presenceChannelRef.current = presenceChannel;
+
+    const syncPresenceState = () => {
+      const state = presenceChannel.presenceState<{
+        participant_id?: string;
+        is_editing?: boolean;
+      }>();
+      const nextEditing = new Set<string>();
+      for (const [key, presences] of Object.entries(state)) {
+        if (Array.isArray(presences) && presences.some((p) => Boolean(p?.is_editing))) {
+          nextEditing.add(key);
+        }
+      }
+      setLiveEditingIds(nextEditing);
+    };
+
+    presenceChannel
+      .on("presence", { event: "sync" }, syncPresenceState)
+      .on("presence", { event: "join" }, syncPresenceState)
+      .on("presence", { event: "leave" }, syncPresenceState)
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          void presenceChannel.track({
+            participant_id: participantId,
+            is_editing: isEditingRef.current,
+          });
+        }
+      });
+
+    return () => {
+      presenceChannelRef.current = null;
+      supabase.removeChannel(presenceChannel);
+    };
+  }, [eventId, participantId]);
+
   // --- Best Time Calculator ---
   const optimalWindows = useMemo(() => {
     const totalParticipants = Math.max(1, roster.length);
@@ -1157,7 +1813,7 @@ export default function CommunalCalendar({
         month: "short",
         day: "numeric",
       });
-      const dayBaseMs = new Date(`${dateIso}T00:00:00`).getTime();
+      const { dayStartMs: dayBaseMs } = getZonedDayBoundsMs(dateIso, displayTimeZone);
 
       for (let h = 8; h <= 21; h++) {
         const winStart = dayBaseMs + h * 3600000;
@@ -1228,7 +1884,7 @@ export default function CommunalCalendar({
     }
 
     return picked;
-  }, [days, allBlocks, roster, participantId]);
+  }, [days, allBlocks, roster, participantId, displayTimeZone]);
 
   const participantsWithBlocks = useMemo(
     () => new Set(allBlocks.map((b) => b.participant_id)),
@@ -1237,12 +1893,16 @@ export default function CommunalCalendar({
 
   // --- Drag Interaction Engine ---
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>, dateStr: string) => {
-    if (!canEdit) return;
+    if (e.pointerType === "touch") return;
+    if (!effectiveCanEdit) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
 
     if ((e.target as HTMLElement).closest(".event-piece")) {
       e.stopPropagation();
       return;
     }
+
+    stopAutoScroll();
 
     const col = e.currentTarget;
     col.setPointerCapture(e.pointerId);
@@ -1251,56 +1911,60 @@ export default function CommunalCalendar({
     const dropY = Math.max(0, Math.min(1440, e.clientY - rect.top));
     const startY = Math.floor(dropY / SNAP_PIXELS) * SNAP_PIXELS;
 
-    dragState.current = { isDragging: true, startY, currentY: startY, date: dateStr };
+    dragState.current = {
+      isDragging: true,
+      startY,
+      currentY: startY,
+      date: dateStr,
+      startClientY: e.clientY,
+      lastClientY: e.clientY,
+      lastMoveDir: 0,
+      hasDragged: false,
+      activeCol: col,
+      pointerId: e.pointerId,
+    };
 
-    if (!ghostRef.current) {
-      ghostRef.current = document.createElement("div");
-      ghostRef.current.className = "selection-block";
-      ghostRef.current.style.position = "absolute";
-      ghostRef.current.style.left = "2px";
-      ghostRef.current.style.right = "2px";
-      ghostRef.current.style.background = "rgba(0, 20, 40, 0.14)";
-      ghostRef.current.style.border = "1px solid var(--primary)";
-      ghostRef.current.style.borderRadius = "4px";
-      ghostRef.current.style.padding = "4px 6px";
-      ghostRef.current.style.fontSize = "11px";
-      ghostRef.current.style.fontFamily = "var(--font-mono), monospace";
-      ghostRef.current.style.color = "var(--on-surface)";
-      ghostRef.current.style.fontWeight = "600";
-      ghostRef.current.style.pointerEvents = "none";
-      ghostRef.current.style.zIndex = "10";
-    }
-
-    ghostRef.current.style.display = "block";
-    ghostRef.current.style.top = `${startY}px`;
-    ghostRef.current.style.height = "0px";
-    col.appendChild(ghostRef.current);
+    ensureGhostElement(col, startY);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") return;
     if (!dragState.current.isDragging || !ghostRef.current) return;
 
-    const col = e.currentTarget;
-    const rect = col.getBoundingClientRect();
-    const dropY = Math.max(0, Math.min(1440, e.clientY - rect.top));
+    const deltaY = e.clientY - dragState.current.lastClientY;
+    if (Math.abs(deltaY) >= 1) {
+      dragState.current.lastMoveDir = deltaY > 0 ? 1 : -1;
+    }
+    dragState.current.lastClientY = e.clientY;
+    if (
+      !dragState.current.hasDragged &&
+      Math.abs(e.clientY - dragState.current.startClientY) >= DRAG_ACTIVATION_PX
+    ) {
+      dragState.current.hasDragged = true;
+    }
 
-    dragState.current.currentY = Math.max(
-      0,
-      Math.min(1440, Math.round(dropY / SNAP_PIXELS) * SNAP_PIXELS)
-    );
+    updateDragSelection(e.currentTarget, e.clientY);
 
-    const top = Math.min(dragState.current.startY, dragState.current.currentY);
-    const height = Math.abs(dragState.current.currentY - dragState.current.startY);
-
-    ghostRef.current.style.top = `${top}px`;
-    ghostRef.current.style.height = `${height}px`;
-    ghostRef.current.textContent = formatTimeRange(top, top + height);
+    if (dragState.current.hasDragged) {
+      const velocity = computeAutoScrollVelocity(e.clientY, dragState.current.lastMoveDir);
+      if (velocity !== 0) {
+        ensureAutoScrollLoop();
+      } else {
+        stopAutoScroll();
+      }
+    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") return;
     if (!dragState.current.isDragging) return;
+    stopAutoScroll();
     dragState.current.isDragging = false;
-    e.currentTarget.releasePointerCapture(e.pointerId);
+    dragState.current.activeCol = null;
+    dragState.current.pointerId = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
 
     const top = Math.min(dragState.current.startY, dragState.current.currentY);
     let height = Math.abs(dragState.current.currentY - dragState.current.startY);
@@ -1311,10 +1975,34 @@ export default function CommunalCalendar({
     }
 
     if (ghostRef.current) {
-      ghostRef.current.textContent = formatTimeRange(top, top + height);
+      ghostRef.current.style.boxShadow = "";
+    }
+    const rangeText = formatTimeRange(top, top + height);
+    if (ghostLabelRef.current) {
+      ghostLabelRef.current.textContent = rangeText;
+    } else if (ghostRef.current) {
+      ghostRef.current.textContent = rangeText;
     }
 
     initModalNew(dragState.current.date, top, top + height);
+  };
+
+  const handlePointerCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === "touch") return;
+    if (!dragState.current.isDragging) return;
+    stopAutoScroll();
+    dragState.current.isDragging = false;
+    dragState.current.activeCol = null;
+    dragState.current.pointerId = null;
+    dragState.current.hasDragged = false;
+    dragState.current.lastMoveDir = 0;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (ghostRef.current) {
+      ghostRef.current.style.boxShadow = "";
+      ghostRef.current.style.display = "none";
+    }
   };
 
   const mToHM = (mins: number) => {
@@ -1327,7 +2015,7 @@ export default function CommunalCalendar({
   };
 
   const initModalNew = (dateStr: string, startMins: number, endMins: number) => {
-    if (!canEdit) return;
+    if (!effectiveCanEdit) return;
     const safeStart = Math.max(0, Math.min(1425, startMins));
     const safeEnd = Math.max(safeStart + 15, Math.min(1439, endMins));
     setEditingBlockId(null);
@@ -1340,26 +2028,51 @@ export default function CommunalCalendar({
     setIsModalOpen(true);
   };
 
-  const initModalEdit = (bData: {
-    id: string;
-    date: string;
-    startMins: number;
-    endMins: number;
-    color: BlockStatus;
-    note: string;
-  }) => {
-    if (!canEdit) return;
-    if (ghostRef.current) ghostRef.current.style.display = "none";
+  useEffect(() => {
+    canEditRef.current = effectiveCanEdit;
+    initModalNewRef.current = initModalNew;
+  });
 
-    setEditingBlockId(bData.id);
-    setModalDate(bData.date);
-    setModalStart(mToHM(bData.startMins));
-    setModalEnd(mToHM(Math.min(1439, bData.endMins)));
-    setModalColor(bData.color);
-    setModalNote(bData.note || "");
-    setModalError(null);
-    setIsModalOpen(true);
-  };
+  useEffect(() => {
+    if (!effectiveCanEdit) {
+      stopAutoScroll();
+      dragState.current.isDragging = false;
+      dragState.current.activeCol = null;
+      if (ghostRef.current) {
+        ghostRef.current.style.boxShadow = "";
+        ghostRef.current.style.display = "none";
+      }
+    }
+  }, [effectiveCanEdit, stopAutoScroll]);
+
+  useEffect(() => {
+    if (isModalOpen && editingBlockId && ghostRef.current) {
+      ghostRef.current.style.display = "none";
+    }
+  }, [isModalOpen, editingBlockId]);
+
+  const initModalEdit = useCallback(
+    (bData: {
+      id: string;
+      date: string;
+      startMins: number;
+      endMins: number;
+      color: BlockStatus;
+      note: string;
+    }) => {
+      if (!effectiveCanEdit) return;
+
+      setEditingBlockId(bData.id);
+      setModalDate(bData.date);
+      setModalStart(mToHM(bData.startMins));
+      setModalEnd(mToHM(Math.min(1439, bData.endMins)));
+      setModalColor(bData.color);
+      setModalNote(bData.note || "");
+      setModalError(null);
+      setIsModalOpen(true);
+    },
+    [effectiveCanEdit]
+  );
 
   const handleCloseModal = () => {
     setIsModalOpen(false);
@@ -1367,14 +2080,11 @@ export default function CommunalCalendar({
     if (ghostRef.current) ghostRef.current.style.display = "none";
   };
 
-  const HMToIsoStr = (dateStr: string, mins: number) => {
-    const d = new Date(`${dateStr}T00:00:00`);
-    d.setHours(Math.floor(mins / 60), mins % 60, 0, 0);
-    return d.toISOString();
-  };
+  const HMToIsoStr = (dateStr: string, mins: number) =>
+    zonedDateTimeToUtcIso(dateStr, mins, displayTimeZone);
 
-  const handleSaveDatabaseSync = async (blocksToSave: RawBlock[] = allBlocks) => {
-    if (!canEdit) return;
+  const handleSaveDatabaseSync = async (blocksToSave: RawBlock[] = allBlocks): Promise<boolean> => {
+    if (!canEdit) return false;
     setIsSaving(true);
     try {
       const { error: delErr } = await supabase
@@ -1401,6 +2111,7 @@ export default function CommunalCalendar({
         if (error) throw error;
       }
       await fetchCalendarData();
+      return true;
     } catch (err) {
       toast({
         variant: "error",
@@ -1408,14 +2119,292 @@ export default function CommunalCalendar({
         title: "Could not save availability",
         description: formatAppError(err),
       });
+      return false;
     } finally {
       setIsSaving(false);
     }
   };
 
+  const handleSubmitAvailability = async () => {
+    if (!canEdit || isSubmittingAvailability) return;
+    setIsSubmittingAvailability(true);
+    try {
+      const localBlocks = allBlocks.filter((b) => b.is_local);
+      const hasExplicitAvailable = localBlocks.some((b) => b.status_color === "green");
+
+      let blocksToSave = allBlocks;
+      let didAutoFill = false;
+
+      if (!hasExplicitAvailable) {
+        const targetDateIsos: string[] = [];
+        if (startDate && endDate) {
+          const sParts = startDate.split("-").map(Number);
+          const eParts = endDate.split("-").map(Number);
+          const cursor = new Date(sParts[0], sParts[1] - 1, sParts[2], 0, 0, 0, 0);
+          const maxD = new Date(eParts[0], eParts[1] - 1, eParts[2], 0, 0, 0, 0);
+          while (cursor <= maxD && targetDateIsos.length < 60) {
+            targetDateIsos.push(formatObjToIsoDate(cursor));
+            cursor.setDate(cursor.getDate() + 1);
+          }
+        } else {
+          for (const d of days) {
+            targetDateIsos.push(formatObjToIsoDate(d));
+          }
+        }
+
+        const autoIntervals = buildAutoFillAvailableIntervals(
+          targetDateIsos,
+          localBlocks,
+          displayTimeZone
+        );
+
+        if (autoIntervals.length > 0) {
+          const stamp = Date.now();
+          const autoBlocks: RawBlock[] = autoIntervals.map((iv, idx) => ({
+            id: `local-auto-${stamp}-${idx}`,
+            participant_id: participantId,
+            is_local: true,
+            user_name: localUserName,
+            status_color: "green",
+            custom_note: "",
+            start_time: iv.start_time,
+            end_time: iv.end_time,
+          }));
+          blocksToSave = [...allBlocks, ...autoBlocks];
+          didAutoFill = true;
+          setAllBlocks(blocksToSave);
+        }
+      }
+
+      const savedOk = await handleSaveDatabaseSync(blocksToSave);
+      if (!savedOk) return;
+
+      let submittedIso = new Date().toISOString();
+      const statusRes = await supabase.rpc("set_participant_availability_status", {
+        p_event_id: eventId,
+        p_participant_id: participantId,
+        p_status: "submitted",
+      });
+
+      const isMissingStatusRpc =
+        statusRes.error?.code === "PGRST202" ||
+        (statusRes.error?.message || "")
+          .toLowerCase()
+          .includes("set_participant_availability_status");
+
+      if (
+        !statusRes.error &&
+        Array.isArray(statusRes.data) &&
+        statusRes.data[0]?.availability_submitted_at
+      ) {
+        submittedIso = statusRes.data[0].availability_submitted_at as string;
+      } else if (isMissingStatusRpc) {
+        const legacyRes = await supabase.rpc("set_participant_availability_submitted", {
+          p_event_id: eventId,
+          p_participant_id: participantId,
+          p_submitted: true,
+        });
+        if (
+          !legacyRes.error &&
+          Array.isArray(legacyRes.data) &&
+          legacyRes.data[0]?.availability_submitted_at
+        ) {
+          submittedIso = legacyRes.data[0].availability_submitted_at as string;
+        } else if (
+          legacyRes.error &&
+          legacyRes.error.code !== "PGRST202" &&
+          !(legacyRes.error.message || "")
+            .toLowerCase()
+            .includes("set_participant_availability_submitted")
+        ) {
+          toast({
+            variant: "warning",
+            code: "ROSTER_SYNC",
+            title: "Availability saved",
+            description: formatAppError(
+              legacyRes.error,
+              "Could not sync Submitted timestamp to the server roster."
+            ),
+          });
+        }
+      } else if (statusRes.error) {
+        toast({
+          variant: "warning",
+          code: "ROSTER_SYNC",
+          title: "Availability saved",
+          description: formatAppError(
+            statusRes.error,
+            "Could not sync Submitted status to the server roster."
+          ),
+        });
+      }
+
+      setLocalSubmittedAt(submittedIso);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(submittedPrefKey, submittedIso);
+      }
+      setRoster((prev) =>
+        prev.map((m) =>
+          m.id === participantId
+            ? {
+                ...m,
+                availability_status: "submitted",
+                availability_submitted_at: submittedIso,
+              }
+            : m
+        )
+      );
+      setIsEditMode(false);
+      setInspectedSlot(null);
+      setSelectedSlotKey(null);
+      stopAutoScroll();
+      if (ghostRef.current) {
+        ghostRef.current.style.boxShadow = "";
+        ghostRef.current.style.display = "none";
+      }
+
+      const confirmMsg = didAutoFill
+        ? "Submitted — unfilled slots defaulted to Available."
+        : "Availability submitted — switched to View Mode.";
+      setSubmitBanner(confirmMsg);
+      toast({
+        variant: "success",
+        code: didAutoFill ? "AUTO-FILLED" : "SUBMITTED",
+        title: didAutoFill ? "Submitted with defaults" : "Availability submitted",
+        description: didAutoFill
+          ? "No Available blocks were set, so unfilled slots defaulted to Available."
+          : "Your status is now Submitted in the roster. Click any slot to inspect details.",
+      });
+    } finally {
+      setIsSubmittingAvailability(false);
+    }
+  };
+
+  const handleUnsubmitAvailability = async () => {
+    if (!canEdit || isUnsubmitting) return;
+    setIsUnsubmitting(true);
+    try {
+      const statusRes = await supabase.rpc("set_participant_availability_status", {
+        p_event_id: eventId,
+        p_participant_id: participantId,
+        p_status: "editing",
+      });
+
+      const isMissingStatusRpc =
+        statusRes.error?.code === "PGRST202" ||
+        (statusRes.error?.message || "")
+          .toLowerCase()
+          .includes("set_participant_availability_status");
+
+      if (isMissingStatusRpc) {
+        await supabase.rpc("set_participant_availability_submitted", {
+          p_event_id: eventId,
+          p_participant_id: participantId,
+          p_submitted: false,
+        });
+      }
+
+      setLocalSubmittedAt(null);
+      if (typeof window !== "undefined") {
+        window.localStorage.removeItem(submittedPrefKey);
+      }
+      setRoster((prev) =>
+        prev.map((m) =>
+          m.id === participantId
+            ? {
+                ...m,
+                availability_status: "editing",
+                availability_submitted_at: null,
+              }
+            : m
+        )
+      );
+      setInspectedSlot(null);
+      setSelectedSlotKey(null);
+      setSubmitBanner(null);
+      setIsEditMode(true);
+      toast({
+        variant: "info",
+        code: "UNSUBMITTED",
+        title: "Unsubmitted — Edit Mode active",
+        description: "You can now update your availability and submit again when finished.",
+      });
+    } finally {
+      setIsUnsubmitting(false);
+    }
+  };
+
+  const handleJumpToToday = () => {
+    const todayInTz = getTodayIsoInTimeZone(displayTimeZone);
+    if (startDate) {
+      const sParts = startDate.split("-").map(Number);
+      const tParts = todayInTz.split("-").map(Number);
+      const startMs = Date.UTC(sParts[0], sParts[1] - 1, sParts[2]);
+      const todayMs = Date.UTC(tParts[0], tParts[1] - 1, tParts[2]);
+      const diffDays = Math.floor((todayMs - startMs) / 86400000);
+      let targetOffset = Math.max(0, Math.floor(diffDays / 7));
+      if (endDate) {
+        const eParts = endDate.split("-").map(Number);
+        const endMs = Date.UTC(eParts[0], eParts[1] - 1, eParts[2]);
+        const totalDays = Math.max(0, Math.floor((endMs - startMs) / 86400000));
+        const maxOffset = Math.floor(totalDays / 7);
+        targetOffset = Math.min(maxOffset, targetOffset);
+      }
+      setCurrentWeekOffset(targetOffset);
+    } else {
+      setCurrentWeekOffset(0);
+    }
+
+    const currentHour = getCurrentHourInTimeZone(displayTimeZone);
+    if (gridRef.current) {
+      gridRef.current.scrollTo({
+        top: Math.max(0, (currentHour - 1) * PIXELS_PER_HOUR),
+        behavior: "smooth",
+      });
+    }
+  };
+
+  const handleToggleMember = (memberId: string) => {
+    setSelectedMemberIds((prev) => {
+      const current = prev === null ? roster.map((r) => r.id) : prev;
+      if (current.includes(memberId)) {
+        return current.filter((id) => id !== memberId);
+      }
+      const next = [...current, memberId];
+      return next.length === roster.length ? null : next;
+    });
+  };
+
+  const handleSelectAllMembers = () => {
+    setSelectedMemberIds(null);
+  };
+
+  const handleClearMembers = () => {
+    setSelectedMemberIds([]);
+  };
+
   const handleApplyModal = () => {
-    if (!canEdit) return;
+    if (!effectiveCanEdit) return;
     setModalError(null);
+
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(modalDate) ||
+      Number.isNaN(new Date(`${modalDate}T00:00:00`).getTime())
+    ) {
+      setModalError("Please select a valid date.");
+      return;
+    }
+
+    if ((startDate && modalDate < startDate) || (endDate && modalDate > endDate)) {
+      if (startDate && endDate) {
+        setModalError(`Please select a date within ${startDate} to ${endDate}.`);
+      } else if (startDate) {
+        setModalError(`Please select a date on or after ${startDate}.`);
+      } else {
+        setModalError(`Please select a date on or before ${endDate}.`);
+      }
+      return;
+    }
 
     if (!modalStart || !modalEnd) {
       setModalError("Please enter valid start and end times.");
@@ -1472,7 +2461,7 @@ export default function CommunalCalendar({
   };
 
   const handleDeleteLocal = () => {
-    if (!canEdit) return;
+    if (!effectiveCanEdit) return;
     const newBlocks = allBlocks.filter((b) => b.id !== editingBlockId);
     setAllBlocks(newBlocks);
     handleCloseModal();
@@ -1848,10 +2837,39 @@ export default function CommunalCalendar({
     }
   };
 
+  // --- Filtered Visible Members ---
+  const effectiveRoster: RosterMember[] = useMemo(() => {
+    if (roster.length > 0) return roster;
+    return [
+      {
+        id: participantId,
+        user_id: null,
+        display_name: localUserName.replace(/ \(You\)$/, "") || "You",
+        is_guest: false,
+        availability_status: localSubmittedAt ? "submitted" : "editing",
+        availability_submitted_at: localSubmittedAt,
+        color: getMemberColor(0),
+      },
+    ];
+  }, [roster, participantId, localUserName, localSubmittedAt]);
+
+  const activeMemberIdSet = useMemo(() => {
+    if (selectedMemberIds === null) {
+      return new Set(effectiveRoster.map((m) => m.id));
+    }
+    return new Set(selectedMemberIds);
+  }, [selectedMemberIds, effectiveRoster]);
+
+  const visibleMembers = useMemo(
+    () => effectiveRoster.filter((m) => activeMemberIdSet.has(m.id)),
+    [effectiveRoster, activeMemberIdSet]
+  );
+
   // --- Grid Column Renderer ---
-  const renderDayColumn = (dateIso: string) => {
-    const dayStartMs = new Date(`${dateIso}T00:00:00`).getTime();
-    const dayEndMs = dayStartMs + 86400000;
+  const renderDayColumn = (dateIso: string, dayLabel: string) => {
+    const { dayStartMs, dayEndMs } = getZonedDayBoundsMs(dateIso, displayTimeZone);
+    const totalDayMins = Math.max(1, Math.round((dayEndMs - dayStartMs) / 60000));
+    const totalVisible = visibleMembers.length;
 
     const dayBlocks = allBlocks.filter((b) => {
       const bStartMs = new Date(b.start_time).getTime();
@@ -1859,183 +2877,470 @@ export default function CommunalCalendar({
       return bEndMs > dayStartMs && bStartMs < dayEndMs;
     });
 
-    const segments: BlockMap[] = Array.from({ length: 96 }, () => ({
-      green: { names: new Set(), isLocal: false },
-      orange: { names: new Set(), isLocal: false },
-      red: { names: new Set(), isLocal: false },
-    }));
+    // Build per-15-min slot consensus snapshot across visibleMembers
+    const slots: ConsensusSlotData[] = Array.from({ length: 96 }, (_, i) => {
+      const slotStartMs = dayStartMs + (i * SNAP_MINS * totalDayMins * 60000) / 1440;
+      const slotEndMs = dayStartMs + ((i + 1) * SNAP_MINS * totalDayMins * 60000) / 1440;
 
-    dayBlocks.forEach((b) => {
-      const bStartMs = new Date(b.start_time).getTime();
-      const bEndMs = new Date(b.end_time).getTime();
-      const clampedStartMs = Math.max(bStartMs, dayStartMs);
-      const clampedEndMs = Math.min(bEndMs, dayEndMs);
+      const available: SlotMemberEntry[] = [];
+      const maybe: SlotMemberEntry[] = [];
+      const busy: SlotMemberEntry[] = [];
+      const unset: SlotMemberEntry[] = [];
+      let localBlock: RawBlock | null = null;
 
-      const startMins = Math.floor((clampedStartMs - dayStartMs) / 60000);
-      const endMins = Math.ceil((clampedEndMs - dayStartMs) / 60000);
+      for (const member of visibleMembers) {
+        const mBlocks = dayBlocks.filter(
+          (b) =>
+            b.participant_id === member.id &&
+            new Date(b.end_time).getTime() > slotStartMs &&
+            new Date(b.start_time).getTime() < slotEndMs
+        );
+        const isLocal = member.id === participantId;
+        const primaryNote =
+          mBlocks.find((b) => b.custom_note?.trim())?.custom_note?.trim() || undefined;
+        const entry: SlotMemberEntry = {
+          id: member.id,
+          name: member.display_name,
+          color: member.color,
+          note: primaryNote,
+          isLocal,
+        };
 
-      const sIdx = Math.max(0, Math.floor(startMins / SNAP_MINS));
-      const eIdx = Math.min(96, Math.ceil(endMins / SNAP_MINS));
+        const redBlock = mBlocks.find((b) => b.status_color === "red");
+        const orangeBlock = mBlocks.find((b) => b.status_color === "orange");
+        const greenBlock = mBlocks.find((b) => b.status_color === "green");
 
-      for (let i = sIdx; i < eIdx; i++) {
-        const map = segments[i][b.status_color];
-        map.names.add(b.user_name);
-        if (b.is_local) {
-          map.isLocal = true;
-          map.localId = b.id;
-          map.localNote = b.custom_note;
+        if (redBlock) {
+          busy.push(entry);
+          if (isLocal) localBlock = redBlock;
+        } else if (orangeBlock) {
+          maybe.push(entry);
+          if (isLocal) localBlock = orangeBlock;
+        } else if (greenBlock) {
+          available.push(entry);
+          if (isLocal) localBlock = greenBlock;
+        } else {
+          unset.push(entry);
         }
       }
+
+      let tier: SlotTier = "empty";
+      if (available.length === 0 && maybe.length === 0 && busy.length === 0) {
+        tier = "empty";
+      } else if (
+        busy.length === 0 &&
+        maybe.length === 0 &&
+        available.length === totalVisible &&
+        totalVisible > 0
+      ) {
+        tier = "all_free";
+      } else if (available.length > 0 || maybe.length > 0) {
+        tier = "partial";
+      } else {
+        tier = "busy";
+      }
+
+      return { tier, available, maybe, busy, unset, localBlock };
     });
 
-    const visualBlocks: { key: string; startIdx: number; endIdx: number; data: BlockMap }[] = [];
-    let currentGroup: { key: string; startIdx: number; endIdx: number; data: BlockMap } | null =
-      null;
-
-    const getSegKey = (seg: BlockMap) => {
-      const arr: string[] = [];
-      (["green", "orange", "red"] as BlockStatus[]).forEach((col) => {
-        const names = Array.from(seg[col].names).sort();
-        arr.push(`${col}:${names.join(",")}:${seg[col].isLocal}`);
+    const openSlotDetails = (startIdx: number, endIdx: number, data: ConsensusSlotData) => {
+      const slotKey = `${dateIso}:${startIdx}:${endIdx}`;
+      setSelectedSlotKey(slotKey);
+      setInspectedSlot({
+        dateIso,
+        dayLabel,
+        startMins: startIdx * SNAP_MINS,
+        endMins: endIdx * SNAP_MINS,
+        tier: data.tier,
+        available: data.available,
+        maybe: data.maybe,
+        busy: data.busy,
+        unset: data.unset,
+        totalSelected: totalVisible,
       });
-      return arr.join("|");
     };
 
-    for (let i = 0; i < segments.length; i++) {
-      const seg = segments[i];
-      const isEmpty =
-        seg.green.names.size === 0 && seg.orange.names.size === 0 && seg.red.names.size === 0;
+    const openLocalBlockEditor = (original: RawBlock, fallbackStart: number, fallbackEnd: number) => {
+      const origStartMs = new Date(original.start_time).getTime();
+      const origEndMs = new Date(original.end_time).getTime();
+      const editStartMins =
+        origStartMs >= dayStartMs && origEndMs <= dayEndMs
+          ? Math.floor(((origStartMs - dayStartMs) / (dayEndMs - dayStartMs)) * 1440)
+          : fallbackStart;
+      const editEndMins =
+        origStartMs >= dayStartMs && origEndMs <= dayEndMs
+          ? Math.ceil(((origEndMs - dayStartMs) / (dayEndMs - dayStartMs)) * 1440)
+          : fallbackEnd;
 
-      if (isEmpty) {
-        if (currentGroup) {
-          visualBlocks.push(currentGroup);
-          currentGroup = null;
+      initModalEdit({
+        id: original.id,
+        date: dateIso,
+        startMins: editStartMins,
+        endMins: Math.min(1439, editEndMins),
+        color: original.status_color,
+        note: original.custom_note || "",
+      });
+    };
+
+    // Consensus view merged blocks
+    const consensusBlocks: Array<{
+      key: string;
+      startIdx: number;
+      endIdx: number;
+      data: ConsensusSlotData;
+    }> = [];
+
+    if (viewLayout === "consensus") {
+      let currentGroup: {
+        key: string;
+        startIdx: number;
+        endIdx: number;
+        data: ConsensusSlotData;
+      } | null = null;
+
+      for (let i = 0; i < slots.length; i++) {
+        const s = slots[i];
+        if (s.tier === "empty") {
+          if (currentGroup) {
+            consensusBlocks.push(currentGroup);
+            currentGroup = null;
+          }
+          continue;
         }
-        continue;
+        const sig = `${s.tier}|A:${s.available.map((x) => x.id).join(",")}|M:${s.maybe
+          .map((x) => x.id)
+          .join(",")}|B:${s.busy.map((x) => x.id).join(",")}|L:${s.localBlock?.id ?? ""}`;
+        if (!currentGroup || currentGroup.key !== sig) {
+          if (currentGroup) consensusBlocks.push(currentGroup);
+          currentGroup = { key: sig, startIdx: i, endIdx: i + 1, data: s };
+        } else {
+          currentGroup.endIdx = i + 1;
+        }
       }
-
-      const key = getSegKey(seg);
-      if (!currentGroup || currentGroup.key !== key) {
-        if (currentGroup) visualBlocks.push(currentGroup);
-        currentGroup = { key, startIdx: i, endIdx: i + 1, data: seg };
-      } else {
-        currentGroup.endIdx = i + 1;
-      }
+      if (currentGroup) consensusBlocks.push(currentGroup);
     }
-    if (currentGroup) visualBlocks.push(currentGroup);
 
-    const statusStyles: Record<BlockStatus, { card: string; ring: string; label: string }> = {
+    const tierMeta: Record<
+      Exclude<SlotTier, "empty">,
+      { label: string; Icon: typeof CheckCircle2 }
+    > = {
+      all_free: {
+        label: "All Free",
+        Icon: CheckCircle2,
+      },
+      partial: {
+        label: "Some Free / Maybe",
+        Icon: Clock,
+      },
+      busy: {
+        label: "Busy",
+        Icon: Ban,
+      },
+    };
+
+    const statusLaneStyles: Record<
+      BlockStatus,
+      { bg: string; cls: string; label: string; Icon: typeof CheckCircle2 }
+    > = {
       green: {
-        card: "bg-status-open-container text-on-status-open-container",
-        ring: "ring-1 ring-inset ring-status-open",
-        label: "Open",
+        bg: "var(--slot-green)",
+        cls: "text-green-950 dark:text-green-100",
+        label: "Available",
+        Icon: CheckCircle2,
       },
       orange: {
-        card: "bg-status-negotiable-container text-on-status-negotiable-container",
-        ring: "ring-1 ring-inset ring-status-negotiable",
-        label: "Flex",
+        bg: "var(--slot-yellow)",
+        cls: "text-yellow-950 dark:text-yellow-100 slot-pattern-partial",
+        label: "Maybe",
+        Icon: Clock,
       },
       red: {
-        card: "bg-status-busy-container text-on-status-busy-container",
-        ring: "ring-1 ring-inset ring-status-busy",
+        bg: "var(--slot-red)",
+        cls: "text-red-950 dark:text-red-100 slot-pattern-busy",
         label: "Busy",
+        Icon: Ban,
       },
     };
 
     return (
       <div
-        className="day-column flex-1 border-r border-outline-variant last:border-r-0 relative touch-none select-none"
+        className="day-column flex-1 min-w-0 border-r border-outline-variant last:border-r-0 relative touch-pan-x touch-pan-y calendar-day-column select-none"
         key={dateIso}
         data-date={dateIso}
         onPointerDown={(e) => handlePointerDown(e, dateIso)}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
         style={{
           height: "1440px",
           backgroundSize: "100% 60px",
           backgroundImage: "linear-gradient(to bottom, var(--outline-variant) 1px, transparent 1px)",
-          cursor: canEdit ? "crosshair" : "default",
+          cursor: effectiveCanEdit ? "crosshair" : "default",
         }}
       >
-        {visualBlocks.map((vb, i) => {
-          const top = vb.startIdx * SNAP_PIXELS;
-          const height = (vb.endIdx - vb.startIdx) * SNAP_PIXELS;
-          const activeColors = (["green", "orange", "red"] as BlockStatus[]).filter(
-            (c) => vb.data[c].names.size > 0
-          );
+        {viewLayout === "consensus" ? (
+          consensusBlocks.map((vb) => {
+            const { data } = vb;
+            if (data.tier === "empty") return null;
 
-          return (
-            <div
-              key={i}
-              style={{
-                position: "absolute",
-                top: `${top}px`,
-                height: `${height}px`,
-                left: "2px",
-                right: "2px",
-                display: "flex",
-                gap: "2px",
-                zIndex: 2,
-              }}
-            >
-              {activeColors.map((col) => {
-                const isLocal = vb.data[col].isLocal;
-                const bData = vb.data[col];
-                const isClickable = Boolean(canEdit && isLocal && bData.localId);
-                const styles = statusStyles[col];
+            const top = vb.startIdx * SNAP_PIXELS;
+            const height = (vb.endIdx - vb.startIdx) * SNAP_PIXELS;
+            const startMins = vb.startIdx * SNAP_MINS;
+            const endMins = vb.endIdx * SNAP_MINS;
+            const slotKey = `${dateIso}:${vb.startIdx}:${vb.endIdx}`;
+            const isSelected = selectedSlotKey === slotKey;
+            const hasLocal = Boolean(data.localBlock);
+            const meta = tierMeta[data.tier];
+            const TierIcon = meta.Icon;
 
-                return (
-                  <div
-                    key={col}
-                    className={`event-piece flex-1 rounded-sm px-1.5 py-1 overflow-hidden transition-opacity ${
-                      styles.card
-                    } ${isLocal ? styles.ring : ""} ${
-                      isClickable
-                        ? "pointer-events-auto cursor-pointer hover:opacity-90"
-                        : "pointer-events-none"
-                    }`}
-                    onClick={(e) => {
-                      if (isClickable && bData.localId) {
-                        e.stopPropagation();
-                        const original = allBlocks.find((b) => b.id === bData.localId);
-                        let editStartMins = vb.startIdx * SNAP_MINS;
-                        let editEndMins = vb.endIdx * SNAP_MINS;
+            const countLabel =
+              data.tier === "busy"
+                ? `${data.busy.length}/${totalVisible}`
+                : `${data.available.length + data.maybe.length}/${totalVisible}`;
 
-                        if (original) {
-                          const origStartMs = new Date(original.start_time).getTime();
-                          const origEndMs = new Date(original.end_time).getTime();
-                          editStartMins = Math.floor(
-                            (Math.max(origStartMs, dayStartMs) - dayStartMs) / 60000
-                          );
-                          editEndMins = Math.ceil(
-                            (Math.min(origEndMs, dayEndMs) - dayStartMs) / 60000
-                          );
-                        }
+            const compactChips =
+              data.tier === "busy"
+                ? data.busy
+                : [...data.available, ...data.maybe];
 
-                        initModalEdit({
-                          id: bData.localId,
-                          date: dateIso,
-                          startMins: editStartMins,
-                          endMins: editEndMins,
-                          color: col,
-                          note: original?.custom_note ?? bData.localNote ?? "",
-                        });
-                      }
-                    }}
-                    title={bData.localNote || ""}
-                  >
-                    <div className="font-mono text-mono-sm font-semibold leading-tight truncate">
-                      {bData.names.size} {styles.label}
-                    </div>
-                    <div className="font-body text-[11px] leading-tight opacity-85 truncate">
-                      {Array.from(bData.names).join(", ")}
-                    </div>
+            const tooltipLines = [
+              `${dayLabel} · ${formatTimeRange(startMins, endMins)} (${meta.label})`,
+            ];
+            if (data.available.length > 0) {
+              tooltipLines.push(
+                `Available (${data.available.length}): ${data.available
+                  .map((m) => (m.isLocal ? `${m.name} (You)` : m.name))
+                  .join(", ")}`
+              );
+            }
+            if (data.maybe.length > 0) {
+              tooltipLines.push(
+                `Maybe (${data.maybe.length}): ${data.maybe
+                  .map((m) => (m.isLocal ? `${m.name} (You)` : m.name))
+                  .join(", ")}`
+              );
+            }
+            if (data.busy.length > 0) {
+              tooltipLines.push(
+                `Busy (${data.busy.length}): ${data.busy
+                  .map((m) => (m.isLocal ? `${m.name} (You)` : m.name))
+                  .join(", ")}`
+              );
+            }
+            if (data.localBlock?.custom_note) {
+              tooltipLines.push(`Your note: ${data.localBlock.custom_note}`);
+            }
+
+            const ariaLabel = `${dayLabel}, ${formatTimeRange(startMins, endMins)}, ${
+              meta.label
+            }: ${data.available.length} available, ${data.maybe.length} maybe, ${
+              data.busy.length
+            } busy out of ${totalVisible}${hasLocal ? ", includes your availability" : ""}. ${
+              effectiveCanEdit && hasLocal
+                ? "Click to edit your block."
+                : "Click to view details."
+            }`;
+
+            const borderClasses = isSelected
+              ? "border border-primary ring-2 ring-primary z-[6]"
+              : hasLocal
+              ? `border border-transparent border-l-[3px] border-l-primary ring-1 ring-inset ${
+                  effectiveCanEdit ? "ring-primary/70" : "ring-primary/45"
+                }`
+              : "border border-transparent";
+
+            const activateBlock = (e: React.SyntheticEvent) => {
+              e.stopPropagation();
+              if (effectiveCanEdit && data.localBlock) {
+                openLocalBlockEditor(data.localBlock, startMins, endMins);
+              } else {
+                openSlotDetails(vb.startIdx, vb.endIdx, data);
+              }
+            };
+
+            const slotBg = getConsensusSlotBackground(
+              data.available.length,
+              data.maybe.length,
+              data.busy.length,
+              totalVisible
+            );
+            const activeStatusCount = [
+              data.available.length,
+              data.maybe.length,
+              data.busy.length,
+            ].filter((c) => c > 0).length;
+            const toneCls =
+              activeStatusCount >= 2
+                ? "text-on-surface"
+                : data.available.length > 0
+                ? "text-green-950 dark:text-green-100"
+                : data.maybe.length > 0
+                ? "text-yellow-950 dark:text-yellow-100"
+                : "text-red-950 dark:text-red-100";
+            const patternCls =
+              data.tier === "partial"
+                ? "slot-pattern-partial"
+                : data.tier === "busy"
+                ? "slot-pattern-busy"
+                : "";
+
+            return (
+              <button
+                key={slotKey}
+                type="button"
+                className={`event-piece absolute left-[3px] right-[3px] rounded-sm px-1.5 py-0.5 text-left transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:z-[7] hover:ring-2 hover:ring-primary/60 hover:z-[5] cursor-pointer overflow-hidden flex flex-col justify-between ${toneCls} ${patternCls} ${borderClasses}`}
+                style={{
+                  top: `${top}px`,
+                  height: `${Math.max(15, height)}px`,
+                  zIndex: isSelected ? 6 : 2,
+                  background: slotBg,
+                }}
+                onClick={activateBlock}
+                title={tooltipLines.join("\n")}
+                aria-label={ariaLabel}
+              >
+                <div className="relative z-[1] flex items-center justify-between gap-1 min-w-0 leading-none w-full">
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold tabular-nums shrink-0">
+                    <TierIcon size={12} aria-hidden="true" />
+                    <span>{countLabel}</span>
+                  </span>
+                  {hasLocal && height >= 20 && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-primary shrink-0"
+                      aria-hidden="true"
+                    />
+                  )}
+                </div>
+
+                {height >= 44 && compactChips.length > 0 && (
+                  <div className="relative z-[1] flex items-center gap-0.5 pt-0.5 overflow-hidden">
+                    {compactChips.slice(0, 3).map((m) => (
+                      <span
+                        key={m.id}
+                        className="w-[18px] h-[18px] rounded-full bg-surface-lowest/90 text-on-surface font-mono text-[9px] font-semibold inline-flex items-center justify-center shrink-0"
+                        style={{ boxShadow: `inset 0 0 0 1.5px ${m.color}` }}
+                        aria-hidden="true"
+                      >
+                        {getInitials(m.name)}
+                      </span>
+                    ))}
+                    {compactChips.length > 3 && (
+                      <span className="px-1 h-[18px] rounded-full bg-surface-lowest/80 text-on-surface font-mono text-[9px] font-semibold inline-flex items-center justify-center shrink-0">
+                        +{compactChips.length - 3}
+                      </span>
+                    )}
                   </div>
+                )}
+              </button>
+            );
+          })
+        ) : (
+          /* Compare View: Optional per-person swimlanes */
+          <div className="absolute inset-0 flex">
+            {visibleMembers.map((member) => {
+              const memberBlocks = dayBlocks.filter((b) => b.participant_id === member.id);
+              const laneSlots: Array<RawBlock | null> = Array.from({ length: 96 }, (_, i) => {
+                const sMs = dayStartMs + (i * SNAP_MINS * totalDayMins * 60000) / 1440;
+                const eMs = dayStartMs + ((i + 1) * SNAP_MINS * totalDayMins * 60000) / 1440;
+                const overlapping = memberBlocks.filter(
+                  (b) =>
+                    new Date(b.end_time).getTime() > sMs &&
+                    new Date(b.start_time).getTime() < eMs
                 );
-              })}
-            </div>
-          );
-        })}
+                return (
+                  overlapping.find((b) => b.status_color === "red") ||
+                  overlapping.find((b) => b.status_color === "orange") ||
+                  overlapping.find((b) => b.status_color === "green") ||
+                  null
+                );
+              });
+
+              const laneGroups: Array<{ startIdx: number; endIdx: number; block: RawBlock }> = [];
+              let currentLaneGroup: { startIdx: number; endIdx: number; block: RawBlock } | null =
+                null;
+              for (let i = 0; i < 96; i++) {
+                const blk = laneSlots[i];
+                if (!blk) {
+                  if (currentLaneGroup) {
+                    laneGroups.push(currentLaneGroup);
+                    currentLaneGroup = null;
+                  }
+                  continue;
+                }
+                if (
+                  !currentLaneGroup ||
+                  currentLaneGroup.block.id !== blk.id ||
+                  currentLaneGroup.block.status_color !== blk.status_color
+                ) {
+                  if (currentLaneGroup) laneGroups.push(currentLaneGroup);
+                  currentLaneGroup = { startIdx: i, endIdx: i + 1, block: blk };
+                } else {
+                  currentLaneGroup.endIdx = i + 1;
+                }
+              }
+              if (currentLaneGroup) laneGroups.push(currentLaneGroup);
+
+              const isMeLane = member.id === participantId;
+
+              return (
+                <div
+                  key={member.id}
+                  className="flex-1 min-w-0 relative border-r border-outline-variant/40 last:border-r-0"
+                >
+                  {laneGroups.map((grp) => {
+                    const top = grp.startIdx * SNAP_PIXELS;
+                    const height = (grp.endIdx - grp.startIdx) * SNAP_PIXELS;
+                    const startMins = grp.startIdx * SNAP_MINS;
+                    const endMins = grp.endIdx * SNAP_MINS;
+                    const laneMeta = statusLaneStyles[grp.block.status_color];
+                    const LaneIcon = laneMeta.Icon;
+                    const slotKey = `${dateIso}:${grp.startIdx}:${grp.endIdx}`;
+                    const isSelected = selectedSlotKey === slotKey;
+
+                    const borderCls = isSelected
+                      ? "border border-primary ring-2 ring-primary z-[6]"
+                      : isMeLane
+                      ? "border border-transparent border-l-2 border-l-primary ring-1 ring-inset ring-primary/45"
+                      : "border border-transparent";
+
+                    return (
+                      <button
+                        key={`${member.id}-${grp.startIdx}-${grp.block.id}`}
+                        type="button"
+                        className={`event-piece absolute left-[1px] right-[1px] rounded-sm flex items-start justify-center pt-0.5 hover:ring-2 hover:ring-primary/60 hover:z-[5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:z-[7] cursor-pointer overflow-hidden ${laneMeta.cls} ${borderCls}`}
+                        style={{
+                          top: `${top}px`,
+                          height: `${Math.max(15, height)}px`,
+                          zIndex: isSelected ? 6 : 2,
+                          background: laneMeta.bg,
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (effectiveCanEdit && isMeLane) {
+                            openLocalBlockEditor(grp.block, startMins, endMins);
+                          } else {
+                            openSlotDetails(grp.startIdx, grp.endIdx, slots[grp.startIdx]);
+                          }
+                        }}
+                        title={`${member.display_name}${isMeLane ? " (You)" : ""} · ${
+                          laneMeta.label
+                        }\n${dayLabel} · ${formatTimeRange(startMins, endMins)}${
+                          grp.block.custom_note ? `\nNote: ${grp.block.custom_note}` : ""
+                        }`}
+                        aria-label={`${member.display_name}, ${laneMeta.label}, ${dayLabel} ${formatTimeRange(
+                          startMins,
+                          endMins
+                        )}`}
+                      >
+                        <LaneIcon size={11} className="relative z-[1]" aria-hidden="true" />
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        )}
 
         {/* Finalised Agenda Overlay */}
         {agendaDate === dateIso && agendaStart && agendaEnd && (
@@ -2086,11 +3391,11 @@ export default function CommunalCalendar({
     return <CalendarContentSkeleton />;
   }
 
-  const todayIso = formatObjToIsoDate(new Date());
+  const todayIso = getTodayIsoInTimeZone(displayTimeZone);
   const defaultModalDate = days.some((d) => formatObjToIsoDate(d) === todayIso)
     ? todayIso
     : formatObjToIsoDate(days[0]);
-  const defaultStartHour = Math.min(22, new Date().getHours() + 1);
+  const defaultStartHour = Math.min(22, getCurrentHourInTimeZone(displayTimeZone) + 1);
 
   const dateSpanLabel =
     days.length > 0
@@ -2101,81 +3406,101 @@ export default function CommunalCalendar({
 
   const topDayIso = optimalWindows[0]?.dateIso;
   const isSplitActive = showGoogleSplit;
+  const submittedCount = effectiveRoster.filter(
+    (m) =>
+      m.availability_status === "submitted" ||
+      Boolean(m.availability_submitted_at) ||
+      (m.id === participantId && Boolean(localSubmittedAt))
+  ).length;
 
   const controlBarNode = (
-    <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
-      <div className="flex items-center gap-gutter-sm">
-        <span className="font-label text-label-sm text-on-surface-variant">MODE:</span>
-        {isHost && onPermissionModeChange ? (
-          <div
-            role="tablist"
-            aria-label="Permission modes"
-            className="inline-flex items-center p-gutter-xs rounded bg-surface-container border border-outline-variant gap-gutter-xs"
-          >
-            {(
-              [
-                ["full_edit", "Full Edit"],
-                ["suggestion", "Suggestion"],
-                ["view_only", "View-Only"],
-              ] as [PermissionLevel, string][]
-            ).map(([perm, label]) => {
-              const selected = roomPermission === perm;
-              return (
-                <button
-                  key={perm}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => onPermissionModeChange(perm)}
-                  className={`btn-press px-gutter-md py-gutter-xs rounded-sm font-label text-label-sm ${
-                    selected
-                      ? "bg-surface-lowest text-on-surface border border-outline-variant"
-                      : "text-on-surface-variant hover:text-on-surface"
-                  }`}
-                >
-                  {label}
-                </button>
-              );
-            })}
-          </div>
-        ) : (
-          <span className="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface uppercase">
-            {canEdit ? "CONTRIBUTOR" : "VIEW-ONLY"}
-          </span>
-        )}
-      </div>
-
-      {canEdit ? (
+    <div className="flex flex-col gap-gutter-sm">
+      <div className="bg-surface-lowest border border-outline-variant rounded-md p-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
         <div className="flex flex-wrap items-center gap-gutter-sm">
-          <span className="font-label text-label-sm text-on-surface-variant">BRUSH:</span>
-          <div className="inline-flex items-center gap-gutter-xs">
+          {isHost && onPermissionModeChange ? (
+            <div
+              role="tablist"
+              aria-label="Permission modes"
+              className="inline-flex items-center p-gutter-xs rounded bg-surface-container border border-outline-variant gap-gutter-xs"
+            >
+              {(
+                [
+                  ["full_edit", "Full Edit"],
+                  ["suggestion", "Suggestion"],
+                  ["view_only", "View-Only"],
+                ] as [PermissionLevel, string][]
+              ).map(([perm, label]) => {
+                const selected = roomPermission === perm;
+                return (
+                  <button
+                    key={perm}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    onClick={() => onPermissionModeChange(perm)}
+                    className={`btn-press px-gutter-md py-gutter-xs rounded-sm font-label text-label-sm ${
+                      selected
+                        ? "bg-surface-lowest text-on-surface border border-outline-variant"
+                        : "text-on-surface-variant hover:text-on-surface"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <span className="px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface uppercase">
+              {canEdit ? "CONTRIBUTOR" : "VIEW-ONLY"}
+            </span>
+          )}
+
+          {/* View vs Edit mode badge */}
+          {effectiveCanEdit ? (
+            <span className="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-sm bg-primary/10 border border-primary/25 text-primary font-mono text-mono-sm uppercase">
+              <Pencil size={11} aria-hidden="true" />
+              <span>EDIT MODE</span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant text-on-surface-variant font-mono text-mono-sm uppercase">
+              <Lock size={11} aria-hidden="true" />
+              <span>VIEW MODE</span>
+            </span>
+          )}
+        </div>
+
+        {/* Brush selector shown strictly in Edit Mode */}
+        {effectiveCanEdit && (
+          <div className="flex flex-wrap items-center gap-gutter-xs">
+            <span className="font-label text-label-sm text-on-surface-variant mr-1">BRUSH:</span>
             {(
               [
                 [
                   "green",
-                  "Open",
-                  "bg-status-open",
-                  "bg-status-open-container text-on-status-open-container border-status-open",
+                  "Available",
+                  CheckCircle2,
+                  "bg-green-500/20 text-green-950 dark:text-green-100 border-green-600/50 dark:border-green-400/50",
                 ],
                 [
                   "orange",
-                  "Negotiable",
-                  "bg-status-negotiable",
-                  "bg-status-negotiable-container text-on-status-negotiable-container border-status-negotiable",
+                  "Maybe",
+                  Clock,
+                  "bg-yellow-400/25 text-yellow-950 dark:text-yellow-100 border-yellow-500/60 dark:border-yellow-400/50",
                 ],
                 [
                   "red",
                   "Busy",
-                  "bg-status-busy",
-                  "bg-status-busy-container text-on-status-busy-container border-status-busy",
+                  Ban,
+                  "bg-red-500/20 text-red-950 dark:text-red-100 border-red-600/50 dark:border-red-400/50",
                 ],
-              ] as [BlockStatus, string, string, string][]
-            ).map(([status, label, dotCls, activeCls]) => {
+              ] as [BlockStatus, string, typeof CheckCircle2, string][]
+            ).map(([status, label, Icon, activeCls]) => {
               const active = activeBrush === status;
               return (
                 <button
                   key={status}
                   type="button"
+                  aria-pressed={active}
                   onClick={() => setActiveBrush(status)}
                   className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm border font-label text-label-sm ${
                     active
@@ -2183,81 +3508,112 @@ export default function CommunalCalendar({
                       : "bg-surface-container text-on-surface-variant border-transparent hover:border-outline-variant"
                   }`}
                 >
-                  <span className={`w-2 h-2 rounded-full ${dotCls}`} />
+                  <Icon size={13} aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               );
             })}
           </div>
+        )}
+
+        {/* Primary Action Controls */}
+        <div className="flex flex-wrap items-center gap-gutter-xs">
+          {effectiveCanEdit ? (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  initModalNew(
+                    defaultModalDate,
+                    defaultStartHour * 60,
+                    (defaultStartHour + 1) * 60
+                  )
+                }
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
+              >
+                <Plus size={14} aria-hidden="true" />
+                <span>Add Block</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAppleModalOpen(true)}
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
+                title="Import Apple iCloud, webcal:// URL, or .ics file"
+              >
+                <Calendar size={14} aria-hidden="true" />
+                <span>Apple / .ics</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isSyncingGoogle}
+                onClick={handleSyncGoogleCalendarClick}
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low disabled:opacity-60"
+              >
+                {isSyncingGoogle ? (
+                  <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Calendar size={14} aria-hidden="true" />
+                )}
+                <span>{isSyncingGoogle ? "Syncing..." : "Sync Google"}</span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={showGoogleSplit}
+                onClick={toggleGoogleSplitView}
+                className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border font-label text-label-lg ${
+                  showGoogleSplit
+                    ? "bg-secondary-container text-on-secondary-container border-primary"
+                    : "bg-surface-lowest text-on-surface border-outline-variant hover:bg-surface-low"
+                }`}
+                title="Toggle side-by-side Google, Apple iCloud, or .ics calendar reference"
+              >
+                <Columns2 size={14} aria-hidden="true" />
+                <span>Calendar View</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                aria-pressed={showGoogleSplit}
+                onClick={toggleGoogleSplitView}
+                className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border font-label text-label-lg ${
+                  showGoogleSplit
+                    ? "bg-secondary-container text-on-secondary-container border-primary"
+                    : "bg-surface-lowest text-on-surface border-outline-variant hover:bg-surface-low"
+                }`}
+                title="Toggle side-by-side Google, Apple iCloud, or .ics calendar reference"
+              >
+                <Columns2 size={14} aria-hidden="true" />
+                <span>Calendar View</span>
+              </button>
+            </>
+          )}
         </div>
-      ) : (
-        <div className="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-sm bg-status-negotiable-container text-on-status-negotiable-container font-mono text-mono-sm">
-          <Lock size={12} aria-hidden="true" />
-          <span>VIEW-ONLY MODE</span>
+      </div>
+
+      {submitBanner && (
+        <div
+          role="status"
+          className="animate-terminal-enter bg-emerald-500/15 dark:bg-emerald-500/15 border border-emerald-600/35 dark:border-emerald-400/35 rounded-md px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm text-emerald-950 dark:text-emerald-100"
+        >
+          <div className="inline-flex items-center gap-gutter-sm font-body text-body-sm">
+            <CheckCircle2 size={16} className="shrink-0" aria-hidden="true" />
+            <span>{submitBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSubmitBanner(null)}
+            aria-label="Dismiss confirmation"
+            className="p-1 rounded hover:bg-emerald-500/15 shrink-0"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
         </div>
       )}
-
-      <div className="flex flex-wrap items-center gap-gutter-xs">
-        {canEdit && (
-          <button
-            type="button"
-            onClick={() =>
-              initModalNew(
-                defaultModalDate,
-                defaultStartHour * 60,
-                (defaultStartHour + 1) * 60
-              )
-            }
-            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
-          >
-            <Plus size={14} aria-hidden="true" />
-            <span>Add Block</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          aria-pressed={showGoogleSplit}
-          onClick={toggleGoogleSplitView}
-          className={`btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded border font-label text-label-lg ${
-            showGoogleSplit
-              ? "bg-secondary-container text-on-secondary-container border-primary"
-              : "bg-surface-lowest text-on-surface border-outline-variant hover:bg-surface-low"
-          }`}
-          title="Toggle side-by-side Google, Apple iCloud, or .ics calendar reference"
-        >
-          <Columns2 size={14} aria-hidden="true" />
-          <span>Calendar View</span>
-        </button>
-
-        {canEdit && (
-          <button
-            type="button"
-            onClick={() => setAppleModalOpen(true)}
-            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low"
-            title="Import Apple iCloud, webcal:// URL, or .ics file"
-          >
-            <Calendar size={14} aria-hidden="true" />
-            <span>Apple / .ics</span>
-          </button>
-        )}
-
-        {canEdit && (
-          <button
-            type="button"
-            disabled={isSyncingGoogle}
-            onClick={handleSyncGoogleCalendarClick}
-            className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:opacity-60"
-          >
-            {isSyncingGoogle ? (
-              <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
-            ) : (
-              <Calendar size={14} aria-hidden="true" />
-            )}
-            <span>{isSyncingGoogle ? "Syncing..." : "Sync Google"}</span>
-          </button>
-        )}
-      </div>
     </div>
   );
 
@@ -2270,11 +3626,13 @@ export default function CommunalCalendar({
           </div>
           <div>
             <span className="font-title text-title-sm text-on-surface block">
-              No availability painted yet
+              No availability added yet
             </span>
             <span className="font-body text-body-sm text-on-surface-variant">
-              {canEdit
-                ? "Drag vertically on any day column to mark Open, Negotiable, or Busy windows—or click Sync Google."
+              {effectiveCanEdit
+                ? "Drag vertically on any day column to mark Available, Maybe, or Busy—or click Submit / Finished to default unfilled slots to Available."
+                : canEdit
+                ? "Click Unsubmit in the bottom-right corner to add or update your open or busy windows."
                 : "Participants have not added availability blocks to this grid yet."}
             </span>
           </div>
@@ -2294,8 +3652,9 @@ export default function CommunalCalendar({
 
   const communalGridNode = (
     <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-hidden">
+      {/* Header Row: Title, Date Range, Today / < / >, View Toggle, Timezone */}
       <div className="px-gutter-lg py-gutter-md border-b border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-low">
-        <div className="flex items-center gap-gutter-sm">
+        <div className="flex flex-wrap items-center gap-gutter-sm min-w-0">
           <h2 className="font-headline text-headline-md text-on-surface">
             GroupSync Calendar
           </h2>
@@ -2307,50 +3666,247 @@ export default function CommunalCalendar({
           <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums uppercase">
             {dateSpanLabel}
           </span>
-        </div>
-
-        <div className="flex items-center gap-gutter-sm">
-          {isSaving ? (
+          {isSaving && (
             <span className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-surface-variant">
-              <RefreshCw size={12} className="animate-spin" />
+              <RefreshCw size={12} className="animate-spin" aria-hidden="true" />
               SAVING...
             </span>
-          ) : (
-            <span className="hidden sm:inline font-body text-body-sm text-on-surface-variant">
-              {canEdit ? "Drag slots to paint or click a block to edit" : "Read-only schedule"}
-            </span>
           )}
+        </div>
 
-          <div className="flex items-center gap-gutter-xs">
+        <div className="flex flex-wrap items-center gap-gutter-xs">
+          {/* Today & Week Navigation */}
+          <div className="inline-flex items-center gap-gutter-xs">
+            <button
+              type="button"
+              onClick={handleJumpToToday}
+              className="btn-press h-9 sm:h-7 px-gutter-sm rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface hover:bg-surface-container"
+            >
+              Today
+            </button>
             <button
               type="button"
               disabled={currentWeekOffset === 0}
               onClick={() => setCurrentWeekOffset((prev) => Math.max(0, prev - 1))}
               aria-label="Previous week"
-              className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
+              className="btn-press w-9 h-9 sm:w-7 sm:h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <ChevronLeft size={15} />
+              <ChevronLeft size={15} aria-hidden="true" />
             </button>
             <button
               type="button"
               disabled={!hasNextWeek}
               onClick={() => setCurrentWeekOffset((prev) => prev + 1)}
               aria-label="Next week"
-              className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
+              className="btn-press w-9 h-9 sm:w-7 sm:h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-40 disabled:cursor-not-allowed"
             >
-              <ChevronRight size={15} />
+              <ChevronRight size={15} aria-hidden="true" />
             </button>
           </div>
+
+          {/* Consensus vs Compare View Toggle */}
+          <div
+            role="tablist"
+            aria-label="Calendar layout view"
+            className="inline-flex items-center p-0.5 rounded border border-outline-variant bg-surface-container"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewLayout === "consensus"}
+              onClick={() => setViewLayout("consensus")}
+              className={`btn-press inline-flex items-center gap-1 h-8 sm:h-6 px-gutter-sm rounded-sm font-label text-label-sm ${
+                viewLayout === "consensus"
+                  ? "bg-surface-lowest text-on-surface border border-outline-variant"
+                  : "text-on-surface-variant hover:text-on-surface border border-transparent"
+              }`}
+            >
+              <LayoutGrid size={12} aria-hidden="true" />
+              <span>Consensus</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewLayout === "compare"}
+              onClick={() => setViewLayout("compare")}
+              className={`btn-press inline-flex items-center gap-1 h-8 sm:h-6 px-gutter-sm rounded-sm font-label text-label-sm ${
+                viewLayout === "compare"
+                  ? "bg-surface-lowest text-on-surface border border-outline-variant"
+                  : "text-on-surface-variant hover:text-on-surface border border-transparent"
+              }`}
+            >
+              <Users size={12} aria-hidden="true" />
+              <span>Compare</span>
+            </button>
+          </div>
+
+          {/* Timezone Selector */}
+          <label className="inline-flex items-center gap-1 h-9 sm:h-7 px-gutter-sm rounded border border-outline-variant bg-surface-lowest text-on-surface-variant">
+            <Globe size={13} aria-hidden="true" className="shrink-0" />
+            <select
+              aria-label="Display timezone"
+              value={displayTimeZone}
+              onChange={(e) => setCustomTimeZone(e.target.value)}
+              className="bg-transparent font-mono text-[11px] text-on-surface focus:outline-none cursor-pointer max-w-[140px]"
+            >
+              {timeZoneOptions.map((tz) => (
+                <option key={tz.value} value={tz.value}>
+                  {tz.label}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
       </div>
 
+      {/* Legend & Member Filter Bar */}
+      <div className="px-gutter-lg py-gutter-sm border-b border-outline-variant bg-surface-lowest flex flex-col gap-gutter-sm">
+        <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+          {/* Legend */}
+          <div className="flex flex-wrap items-center gap-x-gutter-md gap-y-1">
+            <span className="inline-flex items-center gap-1.5 font-body text-body-sm text-on-surface-variant">
+              <span
+                className="relative overflow-hidden w-4 h-3 rounded-sm border border-green-600/40 inline-flex items-center justify-center"
+                style={{ background: "var(--slot-green)" }}
+              >
+                <CheckCircle2
+                  size={9}
+                  className="relative z-[1] text-green-900 dark:text-green-100"
+                  aria-hidden="true"
+                />
+              </span>
+              Available
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-body text-body-sm text-on-surface-variant">
+              <span
+                className="relative overflow-hidden w-4 h-3 rounded-sm slot-pattern-partial border border-yellow-500/50 inline-flex items-center justify-center"
+                style={{ background: "var(--slot-yellow)" }}
+              >
+                <Clock
+                  size={9}
+                  className="relative z-[1] text-yellow-900 dark:text-yellow-100"
+                  aria-hidden="true"
+                />
+              </span>
+              Maybe
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-body text-body-sm text-on-surface-variant">
+              <span
+                className="relative overflow-hidden w-4 h-3 rounded-sm slot-pattern-busy border border-red-600/40 inline-flex items-center justify-center"
+                style={{ background: "var(--slot-red)" }}
+              >
+                <Ban
+                  size={9}
+                  className="relative z-[1] text-red-900 dark:text-red-100"
+                  aria-hidden="true"
+                />
+              </span>
+              Busy
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-body text-body-sm text-on-surface-variant">
+              <span
+                className="w-6 h-3 rounded-sm border border-outline-variant"
+                style={{
+                  background:
+                    "linear-gradient(90deg, var(--slot-green), var(--slot-yellow), var(--slot-red))",
+                }}
+                aria-hidden="true"
+              />
+              Overlap Mix
+            </span>
+            <span className="inline-flex items-center gap-1.5 font-body text-body-sm text-on-surface-variant">
+              <span className="w-4 h-3 rounded-sm border border-primary/40 border-l-[3px] border-l-primary bg-surface-low" />
+              Yours
+            </span>
+          </div>
+
+          <span className="hidden md:inline font-body text-[11px] text-on-surface-variant">
+            {effectiveCanEdit
+              ? "Drag slots to add · Click your block to edit · Submit when done"
+              : "Click any slot to inspect who is available"}
+          </span>
+        </div>
+
+        {/* Member Filter Chips */}
+        <div className="flex flex-wrap items-center gap-gutter-xs">
+          <span className="font-label text-label-sm text-on-surface-variant mr-1">
+            MEMBERS:
+          </span>
+          {effectiveRoster.map((member) => {
+            const isActive = activeMemberIdSet.has(member.id);
+            const isMe = member.id === participantId;
+            const isSubmitted =
+              member.availability_status === "submitted" ||
+              Boolean(member.availability_submitted_at) ||
+              (isMe && Boolean(localSubmittedAt));
+            return (
+              <button
+                key={member.id}
+                type="button"
+                aria-pressed={isActive}
+                onClick={() => handleToggleMember(member.id)}
+                className={`btn-press inline-flex items-center gap-1.5 px-gutter-sm py-0.5 rounded-full border font-body text-[12px] transition-colors ${
+                  isActive
+                    ? "bg-surface-low border-outline text-on-surface"
+                    : "bg-surface-lowest border-outline-variant/60 text-on-surface-variant opacity-55 hover:opacity-85"
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{ backgroundColor: member.color }}
+                  aria-hidden="true"
+                />
+                <span className="truncate max-w-[120px]">
+                  {member.display_name}
+                  {isMe ? " (You)" : ""}
+                </span>
+                {isSubmitted && (
+                  <Check
+                    size={11}
+                    className="text-emerald-700 dark:text-emerald-300 shrink-0"
+                    aria-label="Submitted"
+                  />
+                )}
+              </button>
+            );
+          })}
+
+          {effectiveRoster.length > 0 && (
+            <div className="inline-flex items-center gap-gutter-xs ml-1 pl-2 border-l border-outline-variant">
+              <button
+                type="button"
+                onClick={handleSelectAllMembers}
+                className="font-mono text-[11px] text-primary hover:underline"
+              >
+                Select All
+              </button>
+              <span className="text-outline-variant">·</span>
+              <button
+                type="button"
+                onClick={handleClearMembers}
+                className="font-mono text-[11px] text-on-surface-variant hover:text-on-surface hover:underline"
+              >
+                Clear
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {effectiveCanEdit && (
+        <div className="sm:hidden px-gutter-lg py-gutter-xs border-b border-outline-variant bg-surface-low/60 font-body text-[11px] text-on-surface-variant">
+          Tap or hold &amp; drag to add · Swipe to scroll
+        </div>
+      )}
+
       {/* Scrollable Matrix Container */}
       <div
-        className="h-[540px] overflow-y-auto overflow-x-auto relative"
+        className="h-[min(65dvh,540px)] min-h-[380px] sm:h-[540px] overflow-y-auto overflow-x-auto overscroll-contain relative"
         ref={gridRef}
         onScroll={handleCommunalScroll}
       >
         <div
+          ref={gridHeaderRef}
           className={`flex sticky top-0 z-10 bg-surface-low border-b border-outline-variant ${gridMinWidthCls}`}
         >
           <div className="w-[64px] min-w-[64px] p-gutter-sm border-r border-outline-variant sticky left-0 bg-surface-low z-20 flex items-center justify-center">
@@ -2362,35 +3918,64 @@ export default function CommunalCalendar({
           <div className="flex flex-1">
             {days.map((d) => {
               const dIso = formatObjToIsoDate(d);
-              const isToday = d.toDateString() === new Date().toDateString();
+              const isToday = dIso === todayIso;
               const isTopDay = topDayIso === dIso && allBlocks.length > 0;
               return (
                 <div
                   key={dIso}
-                  className={`flex-1 p-gutter-sm border-r border-outline-variant last:border-r-0 text-center ${
-                    isTopDay ? "bg-status-open-container" : ""
-                  }`}
+                  className="flex-1 min-w-0 p-gutter-xs sm:p-gutter-sm border-r border-outline-variant last:border-r-0 text-center flex flex-col items-center gap-0.5"
                 >
-                  <div
-                    className={`font-label text-label-sm uppercase ${
-                      isTopDay ? "text-on-status-open-container" : "text-on-surface-variant"
-                    }`}
-                  >
-                    {["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}
-                    {isTopDay ? " · TOP" : isToday ? " · NOW" : ""}
+                  <div className="inline-flex items-center gap-1 font-label text-label-sm uppercase text-on-surface-variant">
+                    <span>{["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][d.getDay()]}</span>
+                    {isTopDay && (
+                      <Star
+                        size={11}
+                        className="text-emerald-600 dark:text-emerald-400 fill-emerald-500/30"
+                        aria-label="Best overlap day"
+                      />
+                    )}
                   </div>
                   <div
-                    className={`font-mono text-mono-md tabular-nums ${
-                      isTopDay ? "text-on-status-open-container" : "text-on-surface"
+                    className={`w-7 h-7 rounded-full inline-flex items-center justify-center font-mono text-mono-md tabular-nums ${
+                      isToday
+                        ? "bg-primary text-on-primary font-semibold"
+                        : "text-on-surface"
                     }`}
+                    aria-label={isToday ? `Today, ${d.toDateString()}` : d.toDateString()}
                   >
                     {String(d.getDate()).padStart(2, "0")}
                   </div>
+                  {viewLayout === "compare" && visibleMembers.length > 0 && (
+                    <div className="w-full flex pt-0.5 border-t border-outline-variant/50 mt-0.5">
+                      {visibleMembers.map((m) => (
+                        <div
+                          key={m.id}
+                          title={m.display_name}
+                          className="flex-1 min-w-0 flex items-center justify-center"
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: m.color }}
+                            aria-hidden="true"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             })}
           </div>
         </div>
+
+        {/* Empty filter overlay */}
+        {visibleMembers.length === 0 && (
+          <div className="sticky top-[74px] z-10 flex justify-center pointer-events-none pt-gutter-md">
+            <div className="px-gutter-md py-gutter-xs rounded-full bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant shadow-sm">
+              No members selected — click Select All to view availability
+            </div>
+          </div>
+        )}
 
         <div className={`flex ${gridMinWidthCls}`}>
           <div className="w-[64px] min-w-[64px] border-r border-outline-variant sticky left-0 bg-surface-lowest z-10">
@@ -2405,7 +3990,15 @@ export default function CommunalCalendar({
           </div>
 
           <div className="flex flex-1 relative">
-            {days.map((d) => renderDayColumn(formatObjToIsoDate(d)))}
+            {days.map((d) => {
+              const dIso = formatObjToIsoDate(d);
+              const dLabel = d.toLocaleDateString(undefined, {
+                weekday: "short",
+                month: "short",
+                day: "numeric",
+              });
+              return renderDayColumn(dIso, dLabel);
+            })}
           </div>
         </div>
       </div>
@@ -2527,13 +4120,18 @@ export default function CommunalCalendar({
             {roster.length} {roster.length === 1 ? "Contributor" : "Contributors"}
           </h2>
         </div>
-        <span
-          role="status"
-          className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-status-open-container bg-status-open-container px-gutter-sm py-gutter-xs rounded-sm"
-        >
-          <span className="w-2 h-2 rounded-full bg-status-open" />
-          LIVE
-        </span>
+        <div className="flex items-center gap-gutter-xs shrink-0">
+          <span className="font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm bg-surface-container border border-outline-variant text-on-surface tabular-nums">
+            {submittedCount}/{effectiveRoster.length} SUBMITTED
+          </span>
+          <span
+            role="status"
+            className="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-on-status-open-container bg-status-open-container px-gutter-sm py-gutter-xs rounded-sm"
+          >
+            <span className="w-2 h-2 rounded-full bg-status-open" />
+            LIVE
+          </span>
+        </div>
       </div>
 
       {roster.length === 0 ? (
@@ -2546,6 +4144,18 @@ export default function CommunalCalendar({
             const isRoomHost = Boolean(hostId && member.user_id === hostId);
             const hasBlocks = participantsWithBlocks.has(member.id);
             const isMe = member.id === participantId;
+            const submittedAt =
+              member.availability_submitted_at || (isMe ? localSubmittedAt : null);
+            const isSubmitted =
+              member.availability_status === "submitted" || Boolean(submittedAt);
+            const isCurrentlyEditing =
+              (isMe && effectiveCanEdit) ||
+              (!isMe &&
+                (liveEditingIds.has(member.id) ||
+                  (member.availability_status === "editing" && !isSubmitted)));
+            const submittedLabel = submittedAt
+              ? formatSubmittedTimestamp(submittedAt, displayTimeZone)
+              : "";
 
             return (
               <li
@@ -2554,38 +4164,53 @@ export default function CommunalCalendar({
               >
                 <div className="flex items-center gap-gutter-sm min-w-0">
                   <div
-                    className={`w-7 h-7 rounded-full flex items-center justify-center font-mono text-mono-sm shrink-0 ${
-                      isRoomHost
-                        ? "bg-primary text-on-primary"
-                        : member.is_guest
-                        ? "bg-status-negotiable-container text-on-status-negotiable-container"
-                        : "bg-secondary-container text-on-secondary-container"
-                    }`}
+                    className="w-7 h-7 rounded-full flex items-center justify-center font-mono text-mono-sm shrink-0 text-white"
+                    style={{ backgroundColor: member.color }}
                   >
                     {getInitials(member.display_name)}
                   </div>
                   <div className="min-w-0">
-                    <div className="font-title text-title-sm text-on-surface truncate">
-                      {member.display_name}
-                      {isRoomHost ? " (Host)" : isMe ? " (You)" : ""}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-title text-title-sm text-on-surface truncate">
+                        {member.display_name}
+                        {isRoomHost ? " (Host)" : isMe ? " (You)" : ""}
+                      </span>
+                      {member.is_guest && (
+                        <span className="px-1 py-0.5 rounded-sm bg-surface-container text-on-surface-variant font-mono text-[9px] uppercase shrink-0">
+                          Guest
+                        </span>
+                      )}
                     </div>
-                    <div className="font-body text-body-sm text-on-surface-variant">
-                      {hasBlocks ? "Availability submitted" : "Awaiting blocks"}
+                    <div className="font-body text-body-sm text-on-surface-variant truncate">
+                      {isCurrentlyEditing
+                        ? "Currently editing availability"
+                        : isSubmitted
+                        ? submittedLabel
+                          ? `Submitted ${submittedLabel}`
+                          : "Availability submitted"
+                        : hasBlocks
+                        ? "Draft saved · not yet submitted"
+                        : "Not submitted yet"}
                     </div>
                   </div>
                 </div>
 
-                <span
-                  className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm shrink-0 ${
-                    hasBlocks
-                      ? "text-on-status-open-container bg-status-open-container"
-                      : member.is_guest
-                      ? "text-on-status-negotiable-container bg-status-negotiable-container"
-                      : "text-on-surface-variant bg-surface-container"
-                  }`}
-                >
-                  {hasBlocks ? "READY" : member.is_guest ? "GUEST" : "PENDING"}
-                </span>
+                {isCurrentlyEditing ? (
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] px-gutter-sm py-gutter-xs rounded-sm shrink-0 bg-primary/10 text-primary border border-primary/25">
+                    <Pencil size={11} aria-hidden="true" />
+                    EDITING
+                  </span>
+                ) : isSubmitted ? (
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] px-gutter-sm py-gutter-xs rounded-sm shrink-0 bg-emerald-500/15 text-emerald-900 dark:text-emerald-100 border border-emerald-600/25">
+                    <CheckCircle2 size={11} aria-hidden="true" />
+                    SUBMITTED
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 font-mono text-[11px] px-gutter-sm py-gutter-xs rounded-sm shrink-0 bg-surface-container text-on-surface-variant border border-outline-variant">
+                    <Clock size={11} aria-hidden="true" />
+                    NOT SUBMITTED
+                  </span>
+                )}
               </li>
             );
           })}
@@ -2660,7 +4285,7 @@ export default function CommunalCalendar({
                   ? icloudError
                   : icsError
               }
-              canEdit={canEdit}
+              canEdit={effectiveCanEdit}
               localBlocks={localOnlyBlocks}
               scrollRef={gcalGridRef}
               onScroll={handleGcalScroll}
@@ -2669,7 +4294,7 @@ export default function CommunalCalendar({
               reconnectLoading={gcalLinkLoading}
               onClose={toggleGoogleSplitView}
               onQuickMark={handleQuickMarkGoogleEvent}
-              canSyncBusyBlocks={canEdit}
+              canSyncBusyBlocks={effectiveCanEdit}
               onSyncVisibleBusy={handleSyncVisibleSideBusy}
               syncingBusy={syncingSideBusy}
               icloudConnected={Boolean(icloudCreds)}
@@ -2743,26 +4368,82 @@ export default function CommunalCalendar({
         }}
       />
 
+      {/* Floating Submit / Unsubmit button stacked above ThemeToggle */}
+      {canEdit &&
+        typeof document !== "undefined" &&
+        createPortal(
+          effectiveCanEdit ? (
+            <button
+              type="button"
+              disabled={isSubmittingAvailability || isSaving}
+              onClick={handleSubmitAvailability}
+              style={{
+                bottom: "calc(max(1.25rem, env(safe-area-inset-bottom)) + 48px)",
+                right: "max(1.25rem, env(safe-area-inset-right))",
+              }}
+              className="fixed z-40 btn-press inline-flex items-center gap-gutter-xs min-h-[40px] sm:min-h-0 px-gutter-lg py-gutter-sm rounded bg-green-600 dark:bg-green-600 text-white font-label text-label-lg shadow-lg border border-green-700/40 hover:bg-green-700 disabled:opacity-60"
+            >
+              {isSubmittingAvailability ? (
+                <RefreshCw size={15} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <CheckCircle2 size={15} aria-hidden="true" />
+              )}
+              <span>{isSubmittingAvailability ? "Submitting..." : "Submit / Finished"}</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={isUnsubmitting}
+              onClick={handleUnsubmitAvailability}
+              style={{
+                bottom: "calc(max(1.25rem, env(safe-area-inset-bottom)) + 48px)",
+                right: "max(1.25rem, env(safe-area-inset-right))",
+              }}
+              className="fixed z-40 btn-press inline-flex items-center gap-gutter-xs min-h-[40px] sm:min-h-0 px-gutter-lg py-gutter-sm rounded bg-surface-lowest text-on-surface font-label text-label-lg shadow-lg border border-outline hover:bg-surface-low disabled:opacity-60"
+            >
+              {isUnsubmitting ? (
+                <RefreshCw size={15} className="animate-spin" aria-hidden="true" />
+              ) : (
+                <RotateCcw size={15} aria-hidden="true" />
+              )}
+              <span>{isUnsubmitting ? "Opening..." : "Unsubmit"}</span>
+            </button>
+          ),
+          document.body
+        )}
+
+      {/* Read-Only Slot Details Drawer (View Mode) */}
+      <SlotDetailsDrawer
+        slot={inspectedSlot}
+        timeZoneLabel={utcOffsetLabel}
+        canEdit={canEdit}
+        onClose={() => {
+          setInspectedSlot(null);
+          setSelectedSlotKey(null);
+        }}
+        onEnterEditMode={handleUnsubmitAvailability}
+      />
+
       {/* Block Editor Modal */}
-      {isModalOpen && canEdit && (
+      {isModalOpen && effectiveCanEdit && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-gutter-lg animate-backdrop-enter"
           onClick={(e) => {
             if (e.target === e.currentTarget) handleCloseModal();
           }}
         >
-          <div className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md shadow-lg flex flex-col gap-gutter-md">
+          <div className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md max-h-[90dvh] overflow-y-auto shadow-lg flex flex-col gap-gutter-md">
             <header className="flex items-center justify-between pb-gutter-sm border-b border-outline-variant">
               <div className="flex items-center gap-gutter-xs">
                 <Clock size={16} className="text-primary" aria-hidden="true" />
                 <h3 className="font-headline text-headline-md text-on-surface">
-                  {editingBlockId ? "Adjust Availability Block" : "Paint Availability Block"}
+                  {editingBlockId ? "Adjust Availability Block" : "Add Availability Block"}
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={handleCloseModal}
-                className="w-8 h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
+                className="w-9 h-9 sm:w-8 sm:h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
                 aria-label="Close modal"
               >
                 <X size={16} />
@@ -2782,34 +4463,82 @@ export default function CommunalCalendar({
             <div className="grid grid-cols-3 gap-gutter-xs">
               {(
                 [
-                  ["green", "Open", "bg-status-open text-on-status-open border-status-open"],
+                  [
+                    "green",
+                    "Available",
+                    CheckCircle2,
+                    "bg-green-600 text-white border-green-600",
+                  ],
                   [
                     "orange",
-                    "Negotiable",
-                    "bg-status-negotiable text-on-status-negotiable border-status-negotiable",
+                    "Maybe",
+                    Clock,
+                    "bg-yellow-400 text-yellow-950 border-yellow-500",
                   ],
-                  ["red", "Busy", "bg-status-busy text-on-status-busy border-status-busy"],
-                ] as [BlockStatus, string, string][]
-              ).map(([col, label, activeCls]) => (
+                  [
+                    "red",
+                    "Busy",
+                    Ban,
+                    "bg-red-600 text-white border-red-600",
+                  ],
+                ] as [BlockStatus, string, typeof CheckCircle2, string][]
+              ).map(([col, label, Icon, activeCls]) => (
                 <button
                   key={col}
                   type="button"
                   onClick={() => setModalColor(col)}
-                  className={`btn-press py-gutter-xs px-gutter-sm rounded border font-label text-label-lg ${
+                  className={`btn-press inline-flex items-center justify-center gap-1.5 py-gutter-xs px-gutter-sm rounded border font-label text-label-lg ${
                     modalColor === col
                       ? activeCls
                       : "bg-surface-low text-on-surface-variant border-outline-variant hover:text-on-surface"
                   }`}
                 >
-                  {label}
+                  <Icon size={14} aria-hidden="true" />
+                  <span>{label}</span>
                 </button>
               ))}
             </div>
 
+            <div className="flex flex-col gap-gutter-xs">
+              <div className="flex items-center justify-between gap-gutter-sm">
+                <label
+                  htmlFor="block-modal-date"
+                  className="font-label text-label-sm text-on-surface-variant"
+                >
+                  DATE
+                </label>
+                {/^\d{4}-\d{2}-\d{2}$/.test(modalDate) &&
+                  !Number.isNaN(new Date(`${modalDate}T00:00:00`).getTime()) && (
+                    <span className="font-mono text-mono-sm text-on-surface-variant">
+                      {new Date(`${modalDate}T00:00:00`).toLocaleDateString(undefined, {
+                        weekday: "short",
+                        month: "short",
+                        day: "numeric",
+                      })}
+                    </span>
+                  )}
+              </div>
+              <input
+                id="block-modal-date"
+                type="date"
+                value={modalDate}
+                min={startDate || undefined}
+                max={endDate || undefined}
+                onChange={(e) => setModalDate(e.target.value)}
+                className="w-full rounded border border-outline-variant bg-surface-low px-gutter-sm py-gutter-xs font-mono text-mono-md text-on-surface"
+              />
+            </div>
+
             <div className="grid grid-cols-2 gap-gutter-sm">
               <div className="flex flex-col gap-gutter-xs">
-                <label className="font-label text-label-sm text-on-surface-variant">START</label>
+                <label
+                  htmlFor="block-modal-start"
+                  className="font-label text-label-sm text-on-surface-variant"
+                >
+                  START
+                </label>
                 <input
+                  id="block-modal-start"
                   type="time"
                   step="60"
                   value={modalStart}
@@ -2818,8 +4547,14 @@ export default function CommunalCalendar({
                 />
               </div>
               <div className="flex flex-col gap-gutter-xs">
-                <label className="font-label text-label-sm text-on-surface-variant">END</label>
+                <label
+                  htmlFor="block-modal-end"
+                  className="font-label text-label-sm text-on-surface-variant"
+                >
+                  END
+                </label>
                 <input
+                  id="block-modal-end"
                   type="time"
                   step="60"
                   value={modalEnd}
@@ -2830,10 +4565,14 @@ export default function CommunalCalendar({
             </div>
 
             <div className="flex flex-col gap-gutter-xs">
-              <label className="font-label text-label-sm text-on-surface-variant">
-                CUSTOM NOTE (OPT-IN)
+              <label
+                htmlFor="block-modal-note"
+                className="font-label text-label-sm text-on-surface-variant"
+              >
+                CUSTOM NOTE (OPTIONAL)
               </label>
               <input
+                id="block-modal-note"
                 type="text"
                 placeholder="e.g. Can join after 6:15 PM"
                 value={modalNote}
@@ -2882,7 +4621,7 @@ export default function CommunalCalendar({
           onClick={() => setSyncPrivacyPromptOpen(false)}
         >
           <div
-            className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md shadow-lg flex flex-col gap-gutter-md"
+            className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md max-h-[90dvh] overflow-y-auto shadow-lg flex flex-col gap-gutter-md"
             onClick={(e) => e.stopPropagation()}
           >
             <div>
@@ -2945,7 +4684,7 @@ export default function CommunalCalendar({
             role="dialog"
             aria-modal="true"
             aria-labelledby="gcal-err-title"
-            className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md shadow-lg flex flex-col gap-gutter-md"
+            className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md max-h-[90dvh] overflow-y-auto shadow-lg flex flex-col gap-gutter-md"
             onClick={(e) => e.stopPropagation()}
           >
             <header className="flex items-start justify-between gap-gutter-sm pb-gutter-sm border-b border-outline-variant">
@@ -2966,7 +4705,7 @@ export default function CommunalCalendar({
                 type="button"
                 onClick={() => setGcalErrorModal(null)}
                 aria-label="Dismiss modal"
-                className="w-8 h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
+                className="w-9 h-9 sm:w-8 sm:h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
               >
                 <X size={15} />
               </button>

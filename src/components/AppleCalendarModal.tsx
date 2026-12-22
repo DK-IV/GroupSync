@@ -205,7 +205,7 @@ export function AppleCalendarModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="apple-cal-modal-title"
-        className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-lg flex flex-col gap-gutter-md"
+        className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-lg max-h-[90dvh] overflow-y-auto shadow-lg flex flex-col gap-gutter-md"
       >
         <header className="flex items-start justify-between gap-gutter-sm pb-gutter-sm border-b border-outline-variant">
           <div>
@@ -221,7 +221,7 @@ export function AppleCalendarModal({
             disabled={busyAction}
             onClick={onClose}
             aria-label="Close modal"
-            className="w-8 h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
+            className="w-9 h-9 sm:w-8 sm:h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low"
           >
             <X size={15} />
           </button>

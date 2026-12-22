@@ -545,7 +545,7 @@ export function GoogleCalendarSideView({
                 onClick={onRefresh}
                 aria-label="Refresh calendar view"
                 title="Refresh calendar"
-                className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-50"
+                className="btn-press w-9 h-9 sm:w-7 sm:h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface hover:bg-surface-container disabled:opacity-50"
               >
                 <RefreshCw
                   size={14}
@@ -560,7 +560,7 @@ export function GoogleCalendarSideView({
               onClick={onClose}
               aria-label="Close calendar side view"
               title="Hide side calendar view"
-              className="btn-press w-7 h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
+              className="btn-press w-9 h-9 sm:w-7 sm:h-7 rounded border border-outline-variant bg-surface-lowest flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
             >
               <X size={14} aria-hidden="true" />
             </button>
@@ -819,7 +819,7 @@ export function GoogleCalendarSideView({
           <div
             ref={scrollRef}
             onScroll={onScroll}
-            className="h-[540px] overflow-y-auto overflow-x-auto relative"
+            className="h-[min(65dvh,540px)] min-h-[380px] sm:h-[540px] overflow-y-auto overflow-x-auto overscroll-contain relative"
           >
             {/* Sticky Day Header */}
             <div className="sticky top-0 z-20 bg-[#f1f6ff] dark:bg-[#0e192e] border-b border-blue-200/75 dark:border-blue-900/60 min-w-[520px]">
@@ -1048,7 +1048,7 @@ export function GoogleCalendarSideView({
                 width: `${pickerPos.width}px`,
                 transformOrigin: "top left",
               }}
-              className={`z-50 max-h-[calc(100vh-24px)] overflow-y-auto bg-surface-lowest border border-outline-variant rounded-md shadow-2xl p-gutter-md flex flex-col gap-gutter-sm ${
+              className={`z-50 max-h-[calc(100dvh-24px)] overflow-y-auto bg-surface-lowest border border-outline-variant rounded-md shadow-2xl p-gutter-md flex flex-col gap-gutter-sm ${
                 isPickerClosing
                   ? "animate-dropdown-exit pointer-events-none"
                   : "animate-dropdown-enter"
@@ -1135,7 +1135,7 @@ export function GoogleCalendarSideView({
               aria-modal="true"
               aria-labelledby="gcal-quickmark-title"
               onClick={(e) => e.stopPropagation()}
-              className="animate-dialog-enter w-full max-w-md bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md shadow-2xl"
+              className="animate-dialog-enter w-full max-w-md max-h-[90dvh] overflow-y-auto bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md shadow-2xl"
             >
               <div className="flex items-start justify-between gap-gutter-sm">
                 <div className="flex flex-col gap-gutter-xs min-w-0">

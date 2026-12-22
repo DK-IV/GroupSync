@@ -203,7 +203,7 @@ export function GuestIdentityMenu({
           <section
             role="dialog"
             aria-label="Guest session settings"
-            className={`fixed left-4 right-4 top-20 sm:absolute sm:left-auto sm:right-0 sm:top-[calc(100%+10px)] z-40 w-auto sm:w-[320px] max-h-[calc(100vh-6rem)] overflow-y-auto bg-surface-lowest border border-outline-variant rounded-md shadow-2xl p-gutter-lg flex flex-col gap-gutter-md ${
+            className={`fixed left-4 right-4 top-20 sm:absolute sm:left-auto sm:right-0 sm:top-[calc(100%+10px)] z-40 w-auto sm:w-[320px] max-h-[calc(100dvh-6rem)] overflow-y-auto bg-surface-lowest border border-outline-variant rounded-md shadow-2xl p-gutter-lg flex flex-col gap-gutter-md ${
               isClosing ? "animate-dropdown-exit pointer-events-none" : "animate-dropdown-enter"
             }`}
           >

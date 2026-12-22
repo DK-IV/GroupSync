@@ -15,7 +15,9 @@ export function ThemeToggle() {
   );
 
   if (!mounted) {
-    return <div className="fixed bottom-5 right-5 h-[34px] w-[82px]" />;
+    return (
+      <div className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] h-[38px] sm:h-[34px] w-[82px]" />
+    );
   }
 
   const isDark = resolvedTheme === "dark";
@@ -24,7 +26,7 @@ export function ThemeToggle() {
     <button
       type="button"
       onClick={() => setTheme(isDark ? "light" : "dark")}
-      className="fixed bottom-5 right-5 z-50 inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant text-on-surface shadow-sm hover:bg-surface-low transition-colors duration-state-change font-mono text-mono-sm"
+      className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] z-50 inline-flex items-center gap-gutter-xs min-h-[38px] sm:min-h-0 px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant text-on-surface shadow-sm hover:bg-surface-low transition-colors duration-state-change font-mono text-mono-sm"
       aria-label="Toggle Theme"
       title="Toggle Light / Dark Theme"
     >

@@ -13,7 +13,8 @@ import {
   DndContext,
   closestCenter,
   KeyboardSensor,
-  PointerSensor,
+  MouseSensor,
+  TouchSensor,
   useSensor,
   useSensors,
   DragEndEvent,
@@ -92,7 +93,8 @@ export default function AgendaModule({
   const [agendaEndTime, setAgendaEndTime] = useState<string | null>(null);
 
   const sensors = useSensors(
-    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 120, tolerance: 6 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
@@ -1211,8 +1213,9 @@ function SortableChecklistCard({
             <div
               {...attributes}
               {...listeners}
-              className="pt-1 text-on-surface-variant hover:text-on-surface cursor-grab active:cursor-grabbing shrink-0"
+              className="touch-none select-none p-2 -m-1.5 rounded flex items-center justify-center text-on-surface-variant hover:text-on-surface cursor-grab active:cursor-grabbing shrink-0"
               title="Drag to reorder"
+              aria-label={`Reorder ${title}`}
             >
               <GripVertical size={17} aria-hidden="true" />
             </div>
@@ -1225,7 +1228,7 @@ function SortableChecklistCard({
             aria-checked={isDone}
             aria-label={`Mark "${title}" as ${isDone ? "incomplete" : "completed"}`}
             onClick={() => onToggleComplete(item)}
-            className={`btn-press mt-0.5 w-6 h-6 rounded border flex items-center justify-center shrink-0 transition-colors ${
+            className={`btn-press mt-0.5 w-7 h-7 sm:w-6 sm:h-6 rounded border flex items-center justify-center shrink-0 transition-colors ${
               isDone
                 ? "bg-status-open border-status-open text-on-status-open"
                 : "bg-surface-low border-outline hover:border-primary text-transparent"
@@ -1298,7 +1301,7 @@ function SortableChecklistCard({
                   onStartEditNote();
                 }
               }}
-              className={`btn-press p-gutter-xs rounded ${
+              className={`btn-press p-2 sm:p-gutter-xs rounded ${
                 isEditingNote
                   ? "bg-secondary-container text-on-secondary-container"
                   : "text-on-surface-variant hover:text-on-surface hover:bg-surface-container"
@@ -1312,7 +1315,7 @@ function SortableChecklistCard({
             <button
               type="button"
               onClick={() => onRemove(item.id)}
-              className="btn-press p-gutter-xs rounded text-on-surface-variant hover:text-status-busy hover:bg-status-busy-container"
+              className="btn-press p-2 sm:p-gutter-xs rounded text-on-surface-variant hover:text-status-busy hover:bg-status-busy-container"
               title="Remove from checklist"
               aria-label="Remove from checklist"
             >

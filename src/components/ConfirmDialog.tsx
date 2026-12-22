@@ -50,7 +50,7 @@ export function ConfirmDialog({
         role="dialog"
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
-        className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md shadow-lg flex flex-col gap-gutter-md"
+        className="animate-dialog-enter bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg w-full max-w-md max-h-[90dvh] overflow-y-auto shadow-lg flex flex-col gap-gutter-md"
       >
         <header className="flex items-start justify-between gap-gutter-sm pb-gutter-sm border-b border-outline-variant">
           <div className="flex items-center gap-gutter-sm">
@@ -85,7 +85,7 @@ export function ConfirmDialog({
             disabled={loading}
             onClick={onCancel}
             aria-label="Close dialog"
-            className="w-8 h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low disabled:opacity-50"
+            className="w-9 h-9 sm:w-8 sm:h-8 rounded border border-outline-variant text-on-surface-variant flex items-center justify-center hover:bg-surface-low disabled:opacity-50"
           >
             <X size={15} aria-hidden="true" />
           </button>

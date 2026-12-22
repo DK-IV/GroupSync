@@ -4,6 +4,8 @@ export type EventStatus = "planning" | "planned" | "finalized" | "archived";
 
 export type BlockStatus = "green" | "orange" | "red";
 
+export type AvailabilityStatus = "not_submitted" | "editing" | "submitted";
+
 export type EventRecord = {
   id: string;
   host_id: string;
@@ -26,6 +28,8 @@ export type ParticipantRecord = {
   guest_name?: string | null;
   permission_level?: PermissionLevel;
   has_pin?: boolean;
+  availability_status?: AvailabilityStatus;
+  availability_submitted_at?: string | null;
 };
 
 export type GuestDirectoryEntry = {
