@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { BlockStatus } from "@/types/groupsync";
+import { formatHourLabel, type TimeFormat } from "@/utils/calendarTime";
 import {
   AlertCircle,
   Calendar,
@@ -72,6 +73,7 @@ interface GoogleCalendarSideViewProps {
   onSourceChange: (source: CalendarSideSource) => void;
   days: Date[];
   utcOffsetLabel: string;
+  timeFormat?: TimeFormat;
   dateSpanLabel: string;
   hours: number[];
   calendars: GoogleCalendarMeta[];
@@ -120,8 +122,14 @@ function formatObjToIsoDate(d: Date): string {
   return new Date(d.getTime() - tz).toISOString().slice(0, 10);
 }
 
-function formatTimeHm(iso: string): string {
+function formatTimeHm(iso: string, format: TimeFormat = "24h"): string {
   const d = new Date(iso);
+  if (format === "12h") {
+    const h24 = d.getHours();
+    const suffix = h24 >= 12 ? "PM" : "AM";
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    return `${h12}:${String(d.getMinutes()).padStart(2, "0")} ${suffix}`;
+  }
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
@@ -208,6 +216,7 @@ export function GoogleCalendarSideView({
   onSourceChange,
   days,
   utcOffsetLabel,
+  timeFormat = "24h",
   dateSpanLabel,
   hours,
   calendars,
@@ -934,7 +943,7 @@ export function GoogleCalendarSideView({
                     key={h}
                     className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-blue-200/60 dark:border-blue-900/45"
                   >
-                    {`${String(h).padStart(2, "0")}:00`}
+                    {formatHourLabel(h, timeFormat)}
                   </div>
                 ))}
               </div>
@@ -980,7 +989,10 @@ export function GoogleCalendarSideView({
                             onClick={() => openEventModal(item)}
                             title={`${item.summary}${
                               item.calendarName ? ` · ${item.calendarName}` : ""
-                            } (${formatTimeHm(item.startIso)} – ${formatTimeHm(item.endIso)})`}
+                            } (${formatTimeHm(item.startIso, timeFormat)} – ${formatTimeHm(
+                              item.endIso,
+                              timeFormat
+                            )})`}
                             style={{
                               position: "absolute",
                               top: `${top}px`,
@@ -1000,7 +1012,8 @@ export function GoogleCalendarSideView({
                               </div>
                               {height >= 36 && (
                                 <div className="font-mono text-[10px] opacity-80 truncate">
-                                  {formatTimeHm(item.startIso)} – {formatTimeHm(item.endIso)}
+                                  {formatTimeHm(item.startIso, timeFormat)} –{" "}
+                                  {formatTimeHm(item.endIso, timeFormat)}
                                 </div>
                               )}
                             </div>
@@ -1180,13 +1193,16 @@ export function GoogleCalendarSideView({
                       ? `${
                           selectedEvent.allDayDateIso ||
                           formatObjToIsoDate(new Date(selectedEvent.startIso))
-                        } · All day (00:00 – 23:59)`
+                        } · All day (${
+                          timeFormat === "12h" ? "12:00 AM – 11:59 PM" : "00:00 – 23:59"
+                        })`
                       : `${new Date(selectedEvent.startIso).toLocaleDateString(undefined, {
                           weekday: "short",
                           month: "short",
                           day: "numeric",
-                        })} · ${formatTimeHm(selectedEvent.startIso)} – ${formatTimeHm(
-                          selectedEvent.endIso
+                        })} · ${formatTimeHm(selectedEvent.startIso, timeFormat)} – ${formatTimeHm(
+                          selectedEvent.endIso,
+                          timeFormat
                         )}`}
                   </span>
                 </div>

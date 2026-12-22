@@ -30,6 +30,8 @@ import { buildIcsEvent, downloadIcsFile, parseIcsEvents } from "@/utils/icsCalen
 import {
   CURATED_TIMEZONES,
   buildAutoFillAvailableIntervals,
+  formatHourFull,
+  formatHourLabel,
   formatSubmittedTimestamp,
   formatTimeRange,
   getConsensusSlotBackground,
@@ -39,6 +41,7 @@ import {
   getTodayIsoInTimeZone,
   getZonedDayBoundsMs,
   zonedDateTimeToUtcIso,
+  type TimeFormat,
 } from "@/utils/calendarTime";
 import type { AvailabilityStatus, BlockStatus, PermissionLevel } from "@/types/groupsync";
 import {
@@ -64,6 +67,7 @@ import {
   Star,
   Check,
   RotateCcw,
+  Undo2,
 } from "lucide-react";
 
 const PIXELS_PER_HOUR = 60;
@@ -83,6 +87,12 @@ const AUTO_AVAILABLE_NOTE = "Auto-filled Available";
 const emptySubscribe = () => () => {};
 const GCAL_SPLIT_PREF_KEY = "groupsync_gcal_split_view";
 const GCAL_SELECTED_CALS_KEY = "groupsync_gcal_selected_calendars";
+const TIME_FORMAT_PREF_KEY = "groupsync_time_format";
+
+type CalendarUndoEntry = {
+  label: string;
+  localBlocks: RawBlock[];
+};
 
 type GoogleCalendarListApiItem = {
   id: string;
@@ -109,12 +119,6 @@ const getNext7Days = () => {
 const formatObjToIsoDate = (d: Date) => {
   const tz = d.getTimezoneOffset() * 60000;
   return new Date(d.getTime() - tz).toISOString().slice(0, 10);
-};
-
-const formatHour12 = (hour24: number) => {
-  const suffix = hour24 >= 12 ? "PM" : "AM";
-  const h12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
-  return `${h12}:00 ${suffix}`;
 };
 
 const getInitials = (name: string) => {
@@ -208,6 +212,10 @@ export default function CommunalCalendar({
   const [inspectedSlot, setInspectedSlot] = useState<InspectedSlot | null>(null);
   const [selectedSlotKey, setSelectedSlotKey] = useState<string | null>(null);
   const [customTimeZone, setCustomTimeZone] = useState<string | null>(null);
+  const [timeFormat, setTimeFormat] = useState<TimeFormat>("24h");
+  const timeFormatRef = useRef<TimeFormat>("24h");
+  const [undoStack, setUndoStack] = useState<CalendarUndoEntry[]>([]);
+  const [isUndoing, setIsUndoing] = useState(false);
 
   const submittedPrefKey = `groupsync_submitted_${eventId}_${participantId}`;
   const hasInitializedModeRef = useRef(false);
@@ -1103,7 +1111,7 @@ export default function CommunalCalendar({
 
     ghostRef.current.style.top = `${top}px`;
     ghostRef.current.style.height = `${height}px`;
-    const rangeText = formatTimeRange(top, top + height);
+    const rangeText = formatTimeRange(top, top + height, timeFormatRef.current);
     if (ghostLabelRef.current) {
       ghostLabelRef.current.textContent = rangeText;
     } else {
@@ -1365,7 +1373,7 @@ export default function CommunalCalendar({
             ghostRef.current.style.boxShadow = "0 0 0 2px var(--primary)";
             ghostRef.current.style.height = `${initialEndY - ts.startY}px`;
           }
-          const rangeText = formatTimeRange(ts.startY, initialEndY);
+          const rangeText = formatTimeRange(ts.startY, initialEndY, timeFormatRef.current);
           if (ghostLabelRef.current) {
             ghostLabelRef.current.textContent = rangeText;
           } else if (ghostRef.current) {
@@ -1443,7 +1451,7 @@ export default function CommunalCalendar({
         if (ghostRef.current) {
           ghostRef.current.style.height = `${height}px`;
         }
-        const rangeText = formatTimeRange(top, top + height);
+        const rangeText = formatTimeRange(top, top + height, timeFormatRef.current);
         if (ghostLabelRef.current) {
           ghostLabelRef.current.textContent = rangeText;
         } else if (ghostRef.current) {
@@ -1470,7 +1478,7 @@ export default function CommunalCalendar({
         if (ghostRef.current) {
           ghostRef.current.style.boxShadow = "";
         }
-        const rangeText = formatTimeRange(top, top + height);
+        const rangeText = formatTimeRange(top, top + height, timeFormatRef.current);
         if (ghostLabelRef.current) {
           ghostLabelRef.current.textContent = rangeText;
         } else if (ghostRef.current) {
@@ -1978,7 +1986,7 @@ export default function CommunalCalendar({
     if (ghostRef.current) {
       ghostRef.current.style.boxShadow = "";
     }
-    const rangeText = formatTimeRange(top, top + height);
+    const rangeText = formatTimeRange(top, top + height, timeFormatRef.current);
     if (ghostLabelRef.current) {
       ghostLabelRef.current.textContent = rangeText;
     } else if (ghostRef.current) {
@@ -2418,6 +2426,100 @@ export default function CommunalCalendar({
     setSelectedMemberIds([]);
   };
 
+  useEffect(() => {
+    timeFormatRef.current = timeFormat;
+  }, [timeFormat]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const saved = window.localStorage.getItem(TIME_FORMAT_PREF_KEY);
+    if (saved === "12h" || saved === "24h") {
+      void Promise.resolve().then(() => setTimeFormat(saved));
+    }
+  }, []);
+
+  const toggleTimeFormat = () => {
+    setTimeFormat((prev) => {
+      const next: TimeFormat = prev === "24h" ? "12h" : "24h";
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem(TIME_FORMAT_PREF_KEY, next);
+      }
+      return next;
+    });
+  };
+
+  const pushCalendarUndo = useCallback(
+    (label: string, currentBlocks: RawBlock[] = allBlocks) => {
+      const snapshot = currentBlocks.filter((b) => b.is_local).map((b) => ({ ...b }));
+      setUndoStack((prev) => [...prev.slice(-24), { label, localBlocks: snapshot }]);
+    },
+    [allBlocks]
+  );
+
+  const handleUndoCalendar = useCallback(async () => {
+    if (!effectiveCanEdit || isUndoing || isSaving || undoStack.length === 0) return;
+    const last = undoStack[undoStack.length - 1];
+    setIsUndoing(true);
+    setUndoStack((prev) => prev.slice(0, -1));
+    try {
+      const otherBlocks = allBlocks.filter((b) => !b.is_local);
+      const restored = [...otherBlocks, ...last.localBlocks];
+      setAllBlocks(restored);
+      const savedOk = await handleSaveDatabaseSync(restored);
+      if (!savedOk) {
+        setUndoStack((prev) => [...prev, last]);
+        return;
+      }
+      toast({
+        variant: "info",
+        code: "UNDONE",
+        title: "Action undone",
+        description: `Reverted: ${last.label}`,
+      });
+    } finally {
+      setIsUndoing(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveCanEdit, isUndoing, isSaving, undoStack, allBlocks, toast]);
+
+  useEffect(() => {
+    if (
+      !effectiveCanEdit ||
+      undoStack.length === 0 ||
+      isModalOpen ||
+      appleModalOpen ||
+      syncPrivacyPromptOpen ||
+      Boolean(gcalErrorModal)
+    ) {
+      return;
+    }
+    const handleUndoKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== "z") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      void handleUndoCalendar();
+    };
+    window.addEventListener("keydown", handleUndoKey);
+    return () => window.removeEventListener("keydown", handleUndoKey);
+  }, [
+    effectiveCanEdit,
+    undoStack.length,
+    isModalOpen,
+    appleModalOpen,
+    syncPrivacyPromptOpen,
+    gcalErrorModal,
+    handleUndoCalendar,
+  ]);
+
   const handleApplyModal = () => {
     if (!effectiveCanEdit) return;
     setModalError(null);
@@ -2490,6 +2592,7 @@ export default function CommunalCalendar({
       ];
     }
 
+    pushCalendarUndo(editingBlockId ? "Edit block" : "Add block", allBlocks);
     setAllBlocks(newBlocks);
     handleCloseModal();
     handleSaveDatabaseSync(newBlocks);
@@ -2497,6 +2600,7 @@ export default function CommunalCalendar({
 
   const handleDeleteLocal = () => {
     if (!effectiveCanEdit) return;
+    pushCalendarUndo("Delete block", allBlocks);
     const newBlocks = allBlocks.filter((b) => b.id !== editingBlockId);
     setAllBlocks(newBlocks);
     handleCloseModal();
@@ -2706,6 +2810,7 @@ export default function CommunalCalendar({
       });
 
       const newBlocks = [...preservedLocalBlocks, ...gcalBlocks];
+      pushCalendarUndo("Google Calendar sync", allBlocks);
       setAllBlocks(newBlocks);
       await handleSaveDatabaseSync(newBlocks);
       toast({
@@ -2761,6 +2866,7 @@ export default function CommunalCalendar({
           },
         ];
 
+    pushCalendarUndo("Quick-mark slot", allBlocks);
     setAllBlocks(newBlocks);
     await handleSaveDatabaseSync(newBlocks);
     const statusLabel =
@@ -2823,6 +2929,7 @@ export default function CommunalCalendar({
     });
 
     const newBlocks = [...preservedLocalBlocks, ...importedBlocks];
+    pushCalendarUndo(`Import ${sourceLabel}`, allBlocks);
     setAllBlocks(newBlocks);
     await handleSaveDatabaseSync(newBlocks);
     toast({
@@ -3139,7 +3246,7 @@ export default function CommunalCalendar({
                 : [...data.available, ...data.maybe];
 
             const tooltipLines = [
-              `${dayLabel} · ${formatTimeRange(startMins, endMins)} (${meta.label})`,
+              `${dayLabel} · ${formatTimeRange(startMins, endMins, timeFormat)} (${meta.label})`,
             ];
             if (data.available.length > 0) {
               tooltipLines.push(
@@ -3166,7 +3273,7 @@ export default function CommunalCalendar({
               tooltipLines.push(`Your note: ${data.localBlock.custom_note}`);
             }
 
-            const ariaLabel = `${dayLabel}, ${formatTimeRange(startMins, endMins)}, ${
+            const ariaLabel = `${dayLabel}, ${formatTimeRange(startMins, endMins, timeFormat)}, ${
               meta.label
             }: ${data.available.length} available, ${data.maybe.length} maybe, ${
               data.busy.length
@@ -3359,12 +3466,13 @@ export default function CommunalCalendar({
                         }}
                         title={`${member.display_name}${isMeLane ? " (You)" : ""} · ${
                           laneMeta.label
-                        }\n${dayLabel} · ${formatTimeRange(startMins, endMins)}${
+                        }\n${dayLabel} · ${formatTimeRange(startMins, endMins, timeFormat)}${
                           grp.block.custom_note ? `\nNote: ${grp.block.custom_note}` : ""
                         }`}
                         aria-label={`${member.display_name}, ${laneMeta.label}, ${dayLabel} ${formatTimeRange(
                           startMins,
-                          endMins
+                          endMins,
+                          timeFormat
                         )}`}
                       >
                         <LaneIcon size={11} className="relative z-[1]" aria-hidden="true" />
@@ -3568,6 +3676,35 @@ export default function CommunalCalendar({
               >
                 <Plus size={14} aria-hidden="true" />
                 <span>Add Block</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={undoStack.length === 0 || isUndoing || isSaving}
+                onClick={() => void handleUndoCalendar()}
+                title={
+                  undoStack.length > 0
+                    ? `Undo: ${undoStack[undoStack.length - 1].label} (Ctrl+Z)`
+                    : "Nothing to undo yet"
+                }
+                aria-label={
+                  undoStack.length > 0
+                    ? `Undo ${undoStack[undoStack.length - 1].label}`
+                    : "Undo last calendar change"
+                }
+                className="btn-press inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-lowest border border-outline-variant font-label text-label-lg text-on-surface hover:bg-surface-low disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                {isUndoing ? (
+                  <RefreshCw size={14} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Undo2 size={14} aria-hidden="true" />
+                )}
+                <span>Undo</span>
+                {undoStack.length > 0 && (
+                  <span className="font-mono text-[10px] px-1 rounded-sm bg-surface-container text-on-surface-variant tabular-nums">
+                    {undoStack.length}
+                  </span>
+                )}
               </button>
 
               <button
@@ -3791,6 +3928,19 @@ export default function CommunalCalendar({
               ))}
             </select>
           </label>
+
+          {/* 12H / 24H Time Format Toggle */}
+          <button
+            type="button"
+            aria-pressed={timeFormat === "12h"}
+            onClick={toggleTimeFormat}
+            title={`Switch to ${timeFormat === "24h" ? "12-hour" : "24-hour"} time`}
+            aria-label={`Time format: ${timeFormat === "24h" ? "24-hour" : "12-hour"}. Click to switch.`}
+            className="btn-press inline-flex items-center gap-1 h-9 sm:h-7 px-gutter-sm rounded border border-outline-variant bg-surface-lowest font-mono text-[11px] text-on-surface hover:bg-surface-container tabular-nums shrink-0"
+          >
+            <Clock size={12} className="text-on-surface-variant shrink-0" aria-hidden="true" />
+            <span>{timeFormat === "24h" ? "24H" : "12H"}</span>
+          </button>
         </div>
       </div>
 
@@ -4019,7 +4169,7 @@ export default function CommunalCalendar({
                 key={h}
                 className="h-[60px] pr-gutter-sm pt-1 text-right font-mono text-mono-sm text-on-surface-variant tabular-nums border-b border-outline-variant"
               >
-                {`${String(h).padStart(2, "0")}:00`}
+                {formatHourLabel(h, timeFormat)}
               </div>
             ))}
           </div>
@@ -4119,7 +4269,7 @@ export default function CommunalCalendar({
           >
             <div className="flex items-center justify-between gap-gutter-sm">
               <span className="font-title text-title-sm text-on-surface">
-                #{idx + 1} · {win.dayLabel} · {formatHour12(win.hour)}
+                #{idx + 1} · {win.dayLabel} · {formatHourFull(win.hour, timeFormat)}
               </span>
               <span
                 className={`font-mono text-mono-sm px-gutter-sm py-gutter-xs rounded-sm tabular-nums ${
@@ -4189,7 +4339,7 @@ export default function CommunalCalendar({
                 (liveEditingIds.has(member.id) ||
                   (member.availability_status === "editing" && !isSubmitted)));
             const submittedLabel = submittedAt
-              ? formatSubmittedTimestamp(submittedAt, displayTimeZone)
+              ? formatSubmittedTimestamp(submittedAt, displayTimeZone, timeFormat)
               : "";
 
             return (
@@ -4267,6 +4417,7 @@ export default function CommunalCalendar({
               onSourceChange={setSideSource}
               days={days}
               utcOffsetLabel={utcOffsetLabel}
+              timeFormat={timeFormat}
               dateSpanLabel={dateSpanLabel}
               hours={hours}
               calendars={
@@ -4451,6 +4602,7 @@ export default function CommunalCalendar({
       <SlotDetailsDrawer
         slot={inspectedSlot}
         timeZoneLabel={utcOffsetLabel}
+        timeFormat={timeFormat}
         canEdit={canEdit}
         onClose={() => {
           setInspectedSlot(null);

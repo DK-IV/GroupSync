@@ -170,21 +170,53 @@ export function getZonedDayBoundsMs(
   };
 }
 
-export function formatTimeRange(startMins: number, endMins: number): string {
-  const parse = (m: number) => {
-    const clamped = Math.max(0, Math.min(1440, Math.round(m)));
-    const h = Math.floor(clamped / 60)
-      .toString()
-      .padStart(2, "0");
-    const min = (clamped % 60).toString().padStart(2, "0");
-    return `${h}:${min}`;
-  };
-  return `${parse(startMins)} – ${parse(endMins)}`;
+export type TimeFormat = "24h" | "12h";
+
+export function formatMinutesOfDay(mins: number, format: TimeFormat = "24h"): string {
+  const clamped = Math.max(0, Math.min(1440, Math.round(mins)));
+  const h24 = Math.floor(clamped / 60);
+  const min = clamped % 60;
+  if (format === "12h") {
+    const hMod = h24 % 24;
+    const suffix = hMod >= 12 ? "PM" : "AM";
+    const h12 = hMod % 12 === 0 ? 12 : hMod % 12;
+    return `${h12}:${String(min).padStart(2, "0")} ${suffix}`;
+  }
+  return `${String(h24).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+}
+
+export function formatHourLabel(hour24: number, format: TimeFormat = "24h"): string {
+  const h = ((Math.trunc(hour24) % 24) + 24) % 24;
+  if (format === "12h") {
+    const suffix = h >= 12 ? "PM" : "AM";
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return `${h12} ${suffix}`;
+  }
+  return `${String(h).padStart(2, "0")}:00`;
+}
+
+export function formatHourFull(hour24: number, format: TimeFormat = "24h"): string {
+  const h = ((Math.trunc(hour24) % 24) + 24) % 24;
+  if (format === "12h") {
+    const suffix = h >= 12 ? "PM" : "AM";
+    const h12 = h % 12 === 0 ? 12 : h % 12;
+    return `${h12}:00 ${suffix}`;
+  }
+  return `${String(h).padStart(2, "0")}:00`;
+}
+
+export function formatTimeRange(
+  startMins: number,
+  endMins: number,
+  format: TimeFormat = "24h"
+): string {
+  return `${formatMinutesOfDay(startMins, format)} – ${formatMinutesOfDay(endMins, format)}`;
 }
 
 export function formatSubmittedTimestamp(
   iso: string | null | undefined,
-  timeZone?: string
+  timeZone?: string,
+  format: TimeFormat = "12h"
 ): string {
   if (!iso) return "";
   const d = new Date(iso);
@@ -196,8 +228,9 @@ export function formatSubmittedTimestamp(
     const dateIso = getTodayIsoInTimeZone(tz, d);
     const timeStr = d.toLocaleTimeString(undefined, {
       timeZone: tz,
-      hour: "numeric",
+      hour: format === "12h" ? "numeric" : "2-digit",
       minute: "2-digit",
+      hour12: format === "12h",
     });
     if (dateIso === todayIso) {
       return `Today, ${timeStr}`;
@@ -212,8 +245,9 @@ export function formatSubmittedTimestamp(
     return d.toLocaleString(undefined, {
       month: "short",
       day: "numeric",
-      hour: "numeric",
+      hour: format === "12h" ? "numeric" : "2-digit",
       minute: "2-digit",
+      hour12: format === "12h",
     });
   }
 }

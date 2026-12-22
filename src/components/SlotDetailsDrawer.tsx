@@ -3,7 +3,11 @@
 import { useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Ban, CheckCircle2, Clock, HelpCircle, RotateCcw, X } from "lucide-react";
-import { formatTimeRange, getConsensusSlotBackground } from "@/utils/calendarTime";
+import {
+  formatTimeRange,
+  getConsensusSlotBackground,
+  type TimeFormat,
+} from "@/utils/calendarTime";
 
 export type SlotMemberEntry = {
   id: string;
@@ -29,6 +33,7 @@ export type InspectedSlot = {
 interface SlotDetailsDrawerProps {
   slot: InspectedSlot | null;
   timeZoneLabel: string;
+  timeFormat?: TimeFormat;
   canEdit: boolean;
   onClose: () => void;
   onEnterEditMode?: () => void;
@@ -37,6 +42,7 @@ interface SlotDetailsDrawerProps {
 export function SlotDetailsDrawer({
   slot,
   timeZoneLabel,
+  timeFormat = "24h",
   canEdit,
   onClose,
   onEnterEditMode,
@@ -175,7 +181,7 @@ export function SlotDetailsDrawer({
             </h3>
             <div className="flex flex-wrap items-center gap-gutter-xs">
               <span className="font-mono text-mono-md text-on-surface tabular-nums">
-                {formatTimeRange(slot.startMins, slot.endMins)}
+                {formatTimeRange(slot.startMins, slot.endMins, timeFormat)}
               </span>
               <span className="px-1.5 py-0.5 rounded-sm bg-surface-container border border-outline-variant font-mono text-[10px] text-on-surface-variant">
                 {timeZoneLabel}

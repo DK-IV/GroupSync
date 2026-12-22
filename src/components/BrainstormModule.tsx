@@ -23,7 +23,15 @@ import {
   FileText,
   Lightbulb,
   Filter,
+  Undo2,
+  RefreshCw,
 } from "lucide-react";
+
+type IdeaUndoEntry =
+  | { type: "add"; label: string; ideaId: string }
+  | { type: "edit"; label: string; previous: BrainstormIdea }
+  | { type: "delete"; label: string; idea: BrainstormIdea; myVotes: IdeaVote[] }
+  | { type: "vote"; label: string; previousMyVotes: IdeaVote[] };
 
 const getVoteRank = (v: IdeaVote): number => v.rank_value ?? v.rank_position ?? 0;
 
@@ -65,6 +73,14 @@ export default function BrainstormModule({
   // Confirm delete dialog state
   const [deletingIdea, setDeletingIdea] = useState<BrainstormIdea | null>(null);
   const [deletingLoading, setDeletingLoading] = useState(false);
+
+  // Undo stack state
+  const [undoStack, setUndoStack] = useState<IdeaUndoEntry[]>([]);
+  const [isUndoing, setIsUndoing] = useState(false);
+
+  const pushIdeaUndo = useCallback((entry: IdeaUndoEntry) => {
+    setUndoStack((prev) => [...prev.slice(-24), entry]);
+  }, []);
 
   const fetchIdeas = useCallback(async () => {
     try {
@@ -198,17 +214,29 @@ export default function BrainstormModule({
       setError("");
       setFailedUnfurlText(null);
       try {
-        const { error: dbError } = await supabase.from("brainstorm_ideas").insert([
-          {
-            event_id: eventId,
-            participant_id: participantId,
-            url: "",
-            title: text.trim(),
-            description: "Text Idea",
-            provider_name: "Member Suggestion",
-          },
-        ]);
+        const { data: inserted, error: dbError } = await supabase
+          .from("brainstorm_ideas")
+          .insert([
+            {
+              event_id: eventId,
+              participant_id: participantId,
+              url: "",
+              title: text.trim(),
+              description: "Text Idea",
+              provider_name: "Member Suggestion",
+            },
+          ])
+          .select()
+          .single();
         if (dbError) throw dbError;
+
+        if (inserted?.id) {
+          pushIdeaUndo({
+            type: "add",
+            label: `Add "${inserted.title || text.trim()}"`,
+            ideaId: inserted.id as string,
+          });
+        }
 
         setInputValue("");
         toast({
@@ -223,7 +251,7 @@ export default function BrainstormModule({
         setIsSubmitting(false);
       }
     },
-    [canContribute, eventId, participantId, toast, fetchIdeas]
+    [canContribute, eventId, participantId, toast, fetchIdeas, pushIdeaUndo]
   );
 
   const handleIdeaSubmit = async (e: React.FormEvent) => {
@@ -268,32 +296,54 @@ export default function BrainstormModule({
           return;
         }
 
-        const { error: dbError } = await supabase.from("brainstorm_ideas").insert([
-          {
-            event_id: eventId,
-            participant_id: participantId,
-            url: sanitizeHttpUrl(meta.url) || trimmed,
-            title: meta.title || "Untitled Link",
-            description: meta.description,
-            image_url: sanitizeHttpUrl(meta.image_url),
-            provider_name: meta.provider_name,
-          },
-        ]);
+        const { data: inserted, error: dbError } = await supabase
+          .from("brainstorm_ideas")
+          .insert([
+            {
+              event_id: eventId,
+              participant_id: participantId,
+              url: sanitizeHttpUrl(meta.url) || trimmed,
+              title: meta.title || "Untitled Link",
+              description: meta.description,
+              image_url: sanitizeHttpUrl(meta.image_url),
+              provider_name: meta.provider_name,
+            },
+          ])
+          .select()
+          .single();
 
         if (dbError) throw dbError;
+        if (inserted?.id) {
+          pushIdeaUndo({
+            type: "add",
+            label: `Add "${inserted.title || "Untitled Link"}"`,
+            ideaId: inserted.id as string,
+          });
+        }
       } else {
-        const { error: dbError } = await supabase.from("brainstorm_ideas").insert([
-          {
-            event_id: eventId,
-            participant_id: participantId,
-            url: "",
-            title: trimmed,
-            description: "Text Idea",
-            provider_name: "Member Suggestion",
-          },
-        ]);
+        const { data: inserted, error: dbError } = await supabase
+          .from("brainstorm_ideas")
+          .insert([
+            {
+              event_id: eventId,
+              participant_id: participantId,
+              url: "",
+              title: trimmed,
+              description: "Text Idea",
+              provider_name: "Member Suggestion",
+            },
+          ])
+          .select()
+          .single();
 
         if (dbError) throw dbError;
+        if (inserted?.id) {
+          pushIdeaUndo({
+            type: "add",
+            label: `Add "${inserted.title || trimmed}"`,
+            ideaId: inserted.id as string,
+          });
+        }
       }
 
       setInputValue("");
@@ -313,6 +363,11 @@ export default function BrainstormModule({
 
   const confirmDeleteIdea = async () => {
     if (!deletingIdea) return;
+    const savedIdea = { ...deletingIdea };
+    const savedMyVotes = votes
+      .filter((v) => v.idea_id === deletingIdea.id && v.participant_id === participantId)
+      .map((v) => ({ ...v }));
+
     setDeletingLoading(true);
     const { error: delErr } = await supabase
       .from("brainstorm_ideas")
@@ -332,6 +387,12 @@ export default function BrainstormModule({
 
     const removedId = deletingIdea.id;
     const removedTitle = deletingIdea.title;
+    pushIdeaUndo({
+      type: "delete",
+      label: `Delete "${removedTitle}"`,
+      idea: savedIdea,
+      myVotes: savedMyVotes,
+    });
     setIdeas((prev) => prev.filter((item) => item.id !== removedId));
     setDeletingIdea(null);
     toast({
@@ -340,6 +401,133 @@ export default function BrainstormModule({
       description: `"${removedTitle}" was removed from the board.`,
     });
   };
+
+  const handleUndoIdea = useCallback(async () => {
+    if (!canContribute || isUndoing || undoStack.length === 0) return;
+    const entry = undoStack[undoStack.length - 1];
+    setIsUndoing(true);
+    setUndoStack((prev) => prev.slice(0, -1));
+
+    try {
+      if (entry.type === "add") {
+        const { error: delErr } = await supabase
+          .from("brainstorm_ideas")
+          .delete()
+          .eq("id", entry.ideaId);
+        if (delErr) throw delErr;
+      } else if (entry.type === "edit") {
+        const { error: updErr } = await supabase
+          .from("brainstorm_ideas")
+          .update({
+            title: entry.previous.title,
+            description: entry.previous.description,
+            image_url: entry.previous.image_url,
+          })
+          .eq("id", entry.previous.id);
+        if (updErr) throw updErr;
+      } else if (entry.type === "delete") {
+        const { data: restored, error: insErr } = await supabase
+          .from("brainstorm_ideas")
+          .insert([
+            {
+              event_id: eventId,
+              participant_id: participantId,
+              url: entry.idea.url || "",
+              title: entry.idea.title,
+              description: entry.idea.description,
+              image_url: entry.idea.image_url,
+              provider_name: entry.idea.provider_name,
+            },
+          ])
+          .select()
+          .single();
+        if (insErr) throw insErr;
+
+        if (restored?.id && entry.myVotes.length > 0) {
+          const occupied = new Set(
+            votes
+              .filter((v) => v.participant_id === participantId)
+              .map((v) => getVoteRank(v))
+              .filter((r) => r > 0)
+          );
+          const voteToRestore = entry.myVotes[0];
+          const rankVal = getVoteRank(voteToRestore);
+          if (rankVal > 0 && !occupied.has(rankVal)) {
+            await supabase.from("idea_votes").upsert(
+              {
+                idea_id: restored.id as string,
+                participant_id: participantId,
+                event_id: eventId,
+                rank_value: rankVal,
+              },
+              { onConflict: "idea_id, participant_id" }
+            );
+          }
+        }
+      } else if (entry.type === "vote") {
+        const { error: delErr } = await supabase
+          .from("idea_votes")
+          .delete()
+          .eq("event_id", eventId)
+          .eq("participant_id", participantId);
+        if (delErr) throw delErr;
+
+        const validIds = new Set(ideas.map((i) => i.id));
+        const toRestore = entry.previousMyVotes
+          .filter((v) => validIds.has(v.idea_id) && getVoteRank(v) > 0)
+          .map((v) => ({
+            idea_id: v.idea_id,
+            participant_id: participantId,
+            event_id: eventId,
+            rank_value: getVoteRank(v),
+          }));
+
+        if (toRestore.length > 0) {
+          const { error: insErr } = await supabase.from("idea_votes").insert(toRestore);
+          if (insErr) throw insErr;
+        }
+      }
+
+      await fetchIdeas();
+      toast({
+        variant: "info",
+        code: "UNDONE",
+        title: "Action undone",
+        description: `Reverted: ${entry.label}`,
+      });
+    } catch (err: unknown) {
+      setUndoStack((prev) => [...prev, entry]);
+      toast({
+        variant: "error",
+        code: "UNDO_FAILED",
+        title: "Could not undo action",
+        description: formatAppError(err),
+      });
+    } finally {
+      setIsUndoing(false);
+    }
+  }, [canContribute, isUndoing, undoStack, eventId, participantId, votes, ideas, fetchIdeas, toast]);
+
+  useEffect(() => {
+    if (!canContribute || undoStack.length === 0 || Boolean(deletingIdea)) return;
+    const handleUndoKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== "z") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      void handleUndoIdea();
+    };
+    window.addEventListener("keydown", handleUndoKey);
+    return () => window.removeEventListener("keydown", handleUndoKey);
+  }, [canContribute, undoStack.length, deletingIdea, handleUndoIdea]);
 
   const handleTallyVotes = () => {
     const validIdeaIds = new Set(ideas.map((i) => i.id));
@@ -515,9 +703,41 @@ export default function BrainstormModule({
                 Suggestion Board
               </h2>
             </div>
-            <span className="font-mono text-mono-sm text-on-surface-variant">
-              TIKTOK · REELS · SHORTS · TEXT
-            </span>
+            <div className="flex flex-wrap items-center gap-gutter-sm">
+              <span className="font-mono text-mono-sm text-on-surface-variant">
+                TIKTOK · REELS · SHORTS · TEXT
+              </span>
+              {canContribute && (
+                <button
+                  type="button"
+                  disabled={undoStack.length === 0 || isUndoing}
+                  onClick={() => void handleUndoIdea()}
+                  title={
+                    undoStack.length > 0
+                      ? `Undo: ${undoStack[undoStack.length - 1].label} (Ctrl+Z)`
+                      : "Nothing to undo yet"
+                  }
+                  aria-label={
+                    undoStack.length > 0
+                      ? `Undo ${undoStack[undoStack.length - 1].label}`
+                      : "Undo last brainstorm change"
+                  }
+                  className="btn-press inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded border border-outline-variant bg-surface-lowest font-label text-label-sm text-on-surface hover:bg-surface-low disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                  {isUndoing ? (
+                    <RefreshCw size={13} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Undo2 size={13} aria-hidden="true" />
+                  )}
+                  <span>Undo</span>
+                  {undoStack.length > 0 && (
+                    <span className="font-mono text-[10px] px-1 rounded-sm bg-surface-container text-on-surface-variant tabular-nums">
+                      {undoStack.length}
+                    </span>
+                  )}
+                </button>
+              )}
+            </div>
           </div>
 
           {canContribute ? (
@@ -681,11 +901,24 @@ export default function BrainstormModule({
                   canContribute={canContribute}
                   canEditAgenda={canEditAgenda}
                   isHost={isHost}
-                  onUpdated={(updated) => {
+                  onUpdated={(updated, previous) => {
+                    pushIdeaUndo({
+                      type: "edit",
+                      label: `Edit "${previous.title}"`,
+                      previous,
+                    });
                     setIdeas((prev) =>
                       prev.map((item) => (item.id === updated.id ? updated : item))
                     );
                   }}
+                  onVoteCommitted={(previousMyVotes, label) => {
+                    pushIdeaUndo({
+                      type: "vote",
+                      label,
+                      previousMyVotes,
+                    });
+                  }}
+                  myVotesSnapshot={votes.filter((v) => v.participant_id === participantId)}
                   onRequestDelete={(target) => setDeletingIdea(target)}
                 />
               );
@@ -849,6 +1082,8 @@ function IdeaCard({
   canEditAgenda,
   isHost,
   onUpdated,
+  onVoteCommitted,
+  myVotesSnapshot,
   onRequestDelete,
 }: {
   idea: BrainstormIdea;
@@ -862,7 +1097,9 @@ function IdeaCard({
   canContribute: boolean;
   canEditAgenda: boolean;
   isHost: boolean;
-  onUpdated: (updated: BrainstormIdea) => void;
+  onUpdated: (updated: BrainstormIdea, previous: BrainstormIdea) => void;
+  onVoteCommitted: (previousMyVotes: IdeaVote[], label: string) => void;
+  myVotesSnapshot: IdeaVote[];
   onRequestDelete: (idea: BrainstormIdea) => void;
 }) {
   const { toast } = useToast();
@@ -911,12 +1148,16 @@ function IdeaCard({
       .eq("id", idea.id);
 
     if (!error) {
-      onUpdated({
-        ...idea,
-        description: editDesc,
-        title: editTitle.trim(),
-        image_url: sanitizedImg,
-      });
+      const previous = { ...idea };
+      onUpdated(
+        {
+          ...idea,
+          description: editDesc,
+          title: editTitle.trim(),
+          image_url: sanitizedImg,
+        },
+        previous
+      );
       setIsEditing(false);
       toast({
         variant: "success",
@@ -975,6 +1216,7 @@ function IdeaCard({
 
   const handleVote = async (rank: number) => {
     if (!canContribute) return;
+    const prevSnapshot = myVotesSnapshot.map((v) => ({ ...v }));
     setIsSyncingVote(true);
     try {
       if (currentRank === rank || rank === 0) {
@@ -984,6 +1226,7 @@ function IdeaCard({
           .eq("idea_id", idea.id)
           .eq("participant_id", participantId);
         if (error) throw error;
+        onVoteCommitted(prevSnapshot, `Remove vote on "${idea.title}"`);
       } else {
         if (occupiedRanks.includes(rank)) {
           await supabase
@@ -1004,6 +1247,7 @@ function IdeaCard({
           { onConflict: "idea_id, participant_id" }
         );
         if (error) throw error;
+        onVoteCommitted(prevSnapshot, `Rank "${idea.title}" #${rank}`);
       }
     } catch (e: unknown) {
       toast({
