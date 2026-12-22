@@ -207,6 +207,18 @@ export default function DashboardPage() {
     };
   }, [isCreateOpen, closeCreateMenu]);
 
+  useEffect(() => {
+    if (!editingEventId) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !savingEdit) {
+        e.preventDefault();
+        setEditingEventId(null);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [editingEventId, savingEdit]);
+
   const handleSignOut = async () => {
     await supabase.auth.signOut();
   };

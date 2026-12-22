@@ -1097,7 +1097,12 @@ function IdeaCard({
         )}
 
         {isEditing ? (
-          <div className="rounded bg-surface-low border border-outline-variant p-gutter-md flex flex-col gap-gutter-sm">
+          <div
+            className="rounded bg-surface-low border border-outline-variant p-gutter-md flex flex-col gap-gutter-sm"
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setIsEditing(false);
+            }}
+          >
             {editError && (
               <div
                 role="alert"
@@ -1125,9 +1130,6 @@ function IdeaCard({
               placeholder="Add description or notes..."
               rows={3}
               className="w-full rounded border border-outline-variant bg-surface-lowest px-gutter-sm py-gutter-xs font-body text-body-sm text-on-surface resize-y"
-              onKeyDown={(e) => {
-                if (e.key === "Escape") setIsEditing(false);
-              }}
             />
             <div className="flex justify-end gap-gutter-xs">
               <button

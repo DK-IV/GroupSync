@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { parseIcsEvents } from "@/utils/icsCalendar";
 import type { GoogleCalendarItem, GoogleCalendarMeta } from "@/components/GoogleCalendarSideView";
 import {
@@ -77,6 +77,18 @@ export function AppleCalendarModal({
   const [icloudCalendars, setIcloudCalendars] = useState<GoogleCalendarMeta[]>([]);
   const [selectedIcloudIds, setSelectedIcloudIds] = useState<string[]>([]);
   const [icloudEvents, setIcloudEvents] = useState<GoogleCalendarItem[] | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busyAction) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [open, busyAction, onClose]);
 
   if (!open) return null;
 
