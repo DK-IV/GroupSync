@@ -12,6 +12,7 @@ import { createPortal } from "react-dom";
 import { supabase } from "@/utils/supabase";
 import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
+import { useRealtimeRefresh } from "@/hooks/useRealtimeRefresh";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { CalendarContentSkeleton } from "@/components/TerminalSkeletons";
 import {
@@ -242,6 +243,8 @@ export default function CommunalCalendar({
   const submittedPrefKey = `groupsync_submitted_${eventId}_${participantId}`;
   const hasInitializedModeRef = useRef(false);
   const hasSubmittedColumnRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  const activeMutationsRef = useRef(0);
   const presenceChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const isEditingRef = useRef(false);
   const effectiveCanEdit = canEdit && isEditMode;
@@ -383,6 +386,25 @@ export default function CommunalCalendar({
       setCurrentWeekOffset((prev) => prev + 1);
     }
   }, [safeMobilePageIdx, mobilePageStarts.length, hasNextWeek]);
+
+  const canPrevCalendarPage = isMobile ? canMobilePrevDay : currentWeekOffset > 0;
+  const canNextCalendarPage = isMobile ? canMobileNextDay : hasNextWeek;
+
+  const handlePrevCalendarPage = useCallback(() => {
+    if (isMobile) {
+      handleMobilePrevDays();
+    } else {
+      setCurrentWeekOffset((prev) => Math.max(0, prev - 1));
+    }
+  }, [isMobile, handleMobilePrevDays]);
+
+  const handleNextCalendarPage = useCallback(() => {
+    if (isMobile) {
+      handleMobileNextDays();
+    } else if (hasNextWeek) {
+      setCurrentWeekOffset((prev) => prev + 1);
+    }
+  }, [isMobile, handleMobileNextDays, hasNextWeek]);
 
   const hours = useMemo(() => Array.from({ length: 24 }, (_, i) => i), []);
 
@@ -1683,6 +1705,16 @@ export default function CommunalCalendar({
     updateDragSelection,
   ]);
 
+  useEffect(() => {
+    const handleWindowScroll = () => {
+      if (dragState.current.isDragging && dragState.current.activeCol) {
+        updateDragSelection(dragState.current.activeCol, dragState.current.lastClientY);
+      }
+    };
+    window.addEventListener("scroll", handleWindowScroll, { passive: true });
+    return () => window.removeEventListener("scroll", handleWindowScroll);
+  }, [updateDragSelection]);
+
   const handleCommunalScroll = useCallback(() => {
     if (dragState.current.isDragging && dragState.current.activeCol) {
       updateDragSelection(dragState.current.activeCol, dragState.current.lastClientY);
@@ -1726,13 +1758,16 @@ export default function CommunalCalendar({
     }, 40);
   }, [showGoogleSplit]);
 
-  const fetchCalendarData = useCallback(async () => {
+  const fetchCalendarData = useCallback(async (opts?: { silent?: boolean }) => {
+    const seq = ++fetchSeqRef.current;
     try {
       const { data: evData } = await supabase
         .from("events")
         .select("agenda_date, agenda_start_time, agenda_end_time")
         .eq("id", eventId)
         .maybeSingle();
+
+      if (seq !== fetchSeqRef.current) return;
 
       if (evData) {
         setAgendaDate(evData.agenda_date);
@@ -1781,6 +1816,8 @@ export default function CommunalCalendar({
       } else {
         rosterData = await loadRosterWithoutSubmitted();
       }
+
+      if (seq !== fetchSeqRef.current) return;
 
       let savedLocalSub: string | null = null;
       if (typeof window !== "undefined") {
@@ -1836,6 +1873,7 @@ export default function CommunalCalendar({
         .select("*, participants(guest_name, users(display_name))")
         .eq("event_id", eventId);
 
+      if (seq !== fetchSeqRef.current) return;
       if (blocksErr) throw blocksErr;
 
       if (blocks) {
@@ -1861,49 +1899,72 @@ export default function CommunalCalendar({
         setAllBlocks(formatted);
       }
     } catch (err) {
-      toast({
-        variant: "error",
-        code: "CALENDAR_LOAD_ERROR",
-        title: "Could not refresh calendar",
-        description: formatAppError(err),
-      });
+      if (opts?.silent) {
+        console.warn("[CommunalCalendar] background refresh failed:", err);
+      } else {
+        toast({
+          variant: "error",
+          code: "CALENDAR_LOAD_ERROR",
+          title: "Could not refresh calendar",
+          description: formatAppError(err),
+        });
+      }
     } finally {
       setLoading(false);
     }
   }, [eventId, participantId, toast, canEdit, submittedPrefKey]);
 
+  const { scheduleRefresh } = useRealtimeRefresh(
+    (opts) => fetchCalendarData(opts),
+    {
+      debounceMs: 220,
+      shouldDefer: () =>
+        activeMutationsRef.current > 0 ||
+        dragState.current.isDragging ||
+        touchState.current.phase !== "idle",
+    }
+  );
+
   useEffect(() => {
     void Promise.resolve().then(() => fetchCalendarData());
 
+    let hasSubscribedOnce = false;
     const channel = supabase
       .channel(`calendar-sync-${eventId}`)
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "calendar_blocks", filter: `event_id=eq.${eventId}` },
         () => {
-          fetchCalendarData();
+          scheduleRefresh();
         }
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "participants", filter: `event_id=eq.${eventId}` },
         () => {
-          fetchCalendarData();
+          scheduleRefresh();
         }
       )
       .on(
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "events", filter: `id=eq.${eventId}` },
         () => {
-          fetchCalendarData();
+          scheduleRefresh();
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          if (hasSubscribedOnce) {
+            scheduleRefresh();
+          }
+          hasSubscribedOnce = true;
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [eventId, fetchCalendarData, participantName]);
+  }, [eventId, fetchCalendarData, scheduleRefresh, participantName]);
 
   // Live Presence channel to show who is currently editing availability
   useEffect(() => {
@@ -2269,6 +2330,7 @@ export default function CommunalCalendar({
 
   const handleSaveDatabaseSync = async (blocksToSave: RawBlock[] = allBlocks): Promise<boolean> => {
     if (!canEdit) return false;
+    activeMutationsRef.current += 1;
     setIsSaving(true);
     try {
       const { error: delErr } = await supabase
@@ -2305,12 +2367,14 @@ export default function CommunalCalendar({
       });
       return false;
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setIsSaving(false);
     }
   };
 
   const handleSubmitAvailability = async () => {
     if (!canEdit || isSubmittingAvailability) return;
+    activeMutationsRef.current += 1;
     setIsSubmittingAvailability(true);
     try {
       const localBlocks = allBlocks.filter((b) => b.is_local);
@@ -2462,6 +2526,7 @@ export default function CommunalCalendar({
           : "Your status is now Submitted in the roster. Click any slot to inspect details.",
       });
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setIsSubmittingAvailability(false);
     }
   };
@@ -2471,6 +2536,7 @@ export default function CommunalCalendar({
 
   const handleUnsubmitAvailability = async () => {
     if (!canEdit || isUnsubmitting) return;
+    activeMutationsRef.current += 1;
     setIsUnsubmitting(true);
     try {
       const hasAutoFilled = allBlocks.some(isAutoGeneratedAvailableBlock);
@@ -2531,6 +2597,7 @@ export default function CommunalCalendar({
           : "You can now update your availability and submit again when finished.",
       });
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setIsUnsubmitting(false);
     }
   };
@@ -2660,6 +2727,7 @@ export default function CommunalCalendar({
   const handleUndoCalendar = useCallback(async () => {
     if (!effectiveCanEdit || isUndoing || isSaving || undoStack.length === 0) return;
     const last = undoStack[undoStack.length - 1];
+    activeMutationsRef.current += 1;
     setIsUndoing(true);
     setUndoStack((prev) => prev.slice(0, -1));
     try {
@@ -2678,6 +2746,7 @@ export default function CommunalCalendar({
         description: `Reverted: ${last.label}`,
       });
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setIsUndoing(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3407,7 +3476,7 @@ export default function CommunalCalendar({
 
     return (
       <div
-        className="day-column flex-1 min-w-0 border-r border-outline-variant last:border-r-0 relative touch-pan-y md:touch-pan-x md:touch-pan-y calendar-day-column select-none"
+        className="day-column flex-1 min-w-0 border-r border-outline-variant last:border-r-0 relative touch-pan-y calendar-day-column select-none"
         key={dateIso}
         data-date={dateIso}
         onPointerDown={(e) => handlePointerDown(e, dateIso)}
@@ -4059,10 +4128,8 @@ export default function CommunalCalendar({
       </div>
     ) : null;
 
-  const gridMinWidthCls = isSplitActive ? "md:min-w-[520px]" : "md:min-w-[680px]";
-
   const communalGridNode = (
-    <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-x-clip md:overflow-hidden">
+    <div className="bg-surface-lowest border border-outline-variant rounded-md overflow-x-clip">
       {/* Header Row: Title, Date Range, Today / < / >, View Toggle, Timezone */}
       <div className="px-gutter-md py-gutter-sm md:px-gutter-lg md:py-gutter-md border-b border-outline-variant flex flex-wrap items-center justify-between gap-gutter-sm bg-surface-low">
         <div className="flex flex-wrap items-center justify-between md:justify-start gap-gutter-sm min-w-0 w-full md:w-auto">
@@ -4345,35 +4412,36 @@ export default function CommunalCalendar({
         </div>
       )}
 
-      {/* Matrix Container (flows with main page scroll on mobile; inner scroll on md+) */}
+      {/* Matrix Container (flows with main page scroll on all viewports) */}
       <div
-        className="md:h-[540px] md:overflow-y-auto md:overflow-x-auto md:overscroll-contain relative"
+        className="relative"
         ref={gridRef}
         onScroll={handleCommunalScroll}
       >
-        <div className="flex md:contents">
-          {/* Left mobile-only LettuceMeet arrow rail */}
-          <div className="flex md:hidden flex-col w-7 shrink-0 bg-surface-lowest pt-[60px] pb-6">
+        <div className="flex">
+          {/* Left LettuceMeet arrow rail */}
+          <div className="flex flex-col w-7 md:w-9 shrink-0 bg-surface-lowest pt-[60px] pb-6">
             <div className="sticky top-[50dvh] -translate-y-1/2 flex items-center justify-center">
               <button
                 type="button"
-                disabled={!canMobilePrevDay}
-                onClick={handleMobilePrevDays}
-                aria-label="Previous days"
-                className="btn-press w-7 h-12 flex items-center justify-center text-on-surface active:scale-90 disabled:opacity-20 disabled:cursor-not-allowed transition-opacity"
+                disabled={!canPrevCalendarPage}
+                onClick={handlePrevCalendarPage}
+                aria-label={isMobile ? "Previous days" : "Previous week"}
+                title={isMobile ? "Previous days" : "Previous week"}
+                className="btn-press w-7 md:w-9 h-12 rounded flex items-center justify-center text-on-surface md:hover:bg-surface-low active:scale-90 disabled:opacity-20 disabled:cursor-not-allowed transition-all"
               >
                 <ChevronLeft size={24} strokeWidth={2.5} aria-hidden="true" />
               </button>
             </div>
           </div>
 
-          <div className="flex-1 min-w-0 md:contents">
+          <div className="flex-1 min-w-0">
             <div
               ref={gridHeaderRef}
-              className={`sticky top-[var(--room-header-h,0px)] md:top-0 z-20 bg-surface-low border-b border-outline-variant ${gridMinWidthCls}`}
+              className="sticky top-[var(--room-header-h,0px)] z-20 bg-surface-low border-b border-outline-variant"
             >
               <div className="flex">
-                <div className="w-[44px] min-w-[44px] md:w-[64px] md:min-w-[64px] p-1 md:p-gutter-sm border-r border-outline-variant md:sticky md:left-0 bg-surface-low z-20 flex items-center justify-center">
+                <div className="w-[44px] min-w-[44px] md:w-[64px] md:min-w-[64px] p-1 md:p-gutter-sm border-r border-outline-variant bg-surface-low z-20 flex items-center justify-center">
                   <span className="font-mono text-[10px] md:text-mono-sm text-on-surface-variant">
                     {utcOffsetLabel}
                   </span>
@@ -4435,15 +4503,15 @@ export default function CommunalCalendar({
 
             {/* Empty filter overlay */}
             {visibleMembers.length === 0 && (
-              <div className="sticky top-[calc(var(--room-header-h,0px)+64px)] md:top-[74px] z-10 flex justify-center pointer-events-none pt-gutter-md">
+              <div className="sticky top-[calc(var(--room-header-h,0px)+64px)] z-10 flex justify-center pointer-events-none pt-gutter-md">
                 <div className="px-gutter-md py-gutter-xs rounded-full bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant shadow-sm">
                   No members selected — click Select All to view availability
                 </div>
               </div>
             )}
 
-            <div ref={gridBodyRef} className={`flex ${gridMinWidthCls}`}>
-              <div className="w-[44px] min-w-[44px] md:w-[64px] md:min-w-[64px] border-r border-outline-variant md:sticky md:left-0 bg-surface-lowest z-10">
+            <div ref={gridBodyRef} className="flex">
+              <div className="w-[44px] min-w-[44px] md:w-[64px] md:min-w-[64px] border-r border-outline-variant bg-surface-lowest z-10">
                 {hours.map((h) => (
                   <div
                     key={h}
@@ -4468,15 +4536,16 @@ export default function CommunalCalendar({
             </div>
           </div>
 
-          {/* Right mobile-only LettuceMeet arrow rail */}
-          <div className="flex md:hidden flex-col w-7 shrink-0 bg-surface-lowest pt-[60px] pb-6">
+          {/* Right LettuceMeet arrow rail */}
+          <div className="flex flex-col w-7 md:w-9 shrink-0 bg-surface-lowest pt-[60px] pb-6">
             <div className="sticky top-[50dvh] -translate-y-1/2 flex items-center justify-center">
               <button
                 type="button"
-                disabled={!canMobileNextDay}
-                onClick={handleMobileNextDays}
-                aria-label="Next days"
-                className="btn-press w-7 h-12 flex items-center justify-center text-on-surface active:scale-90 disabled:opacity-20 disabled:cursor-not-allowed transition-opacity"
+                disabled={!canNextCalendarPage}
+                onClick={handleNextCalendarPage}
+                aria-label={isMobile ? "Next days" : "Next week"}
+                title={isMobile ? "Next days" : "Next week"}
+                className="btn-press w-7 md:w-9 h-12 rounded flex items-center justify-center text-on-surface md:hover:bg-surface-low active:scale-90 disabled:opacity-20 disabled:cursor-not-allowed transition-all"
               >
                 <ChevronRight size={24} strokeWidth={2.5} aria-hidden="true" />
               </button>

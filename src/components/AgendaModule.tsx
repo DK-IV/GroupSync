@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { supabase } from "@/utils/supabase";
 import { sanitizeHttpUrl } from "@/utils/urlSafety";
 import { buildIcsEvent, downloadIcsFile } from "@/utils/icsCalendar";
 import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
+import { useRealtimeRefresh } from "@/hooks/useRealtimeRefresh";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { EmptyState } from "@/components/EmptyState";
 import { AgendaContentSkeleton } from "@/components/TerminalSkeletons";
@@ -92,19 +93,26 @@ export default function AgendaModule({
   const [agendaStartTime, setAgendaStartTime] = useState<string | null>(null);
   const [agendaEndTime, setAgendaEndTime] = useState<string | null>(null);
 
+  const fetchSeqRef = useRef(0);
+  const activeMutationsRef = useRef(0);
+  const isDraggingRef = useRef(false);
+
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 5 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 120, tolerance: 6 } }),
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
   );
 
-  const fetchAgenda = useCallback(async () => {
+  const fetchAgenda = useCallback(async (opts?: { silent?: boolean }) => {
+    const seq = ++fetchSeqRef.current;
     try {
       const { data: evData } = await supabase
         .from("events")
         .select("agenda_date, agenda_start_time, agenda_end_time")
         .eq("id", eventId)
         .maybeSingle();
+
+      if (seq !== fetchSeqRef.current) return;
 
       if (evData) {
         setDateStr(evData.agenda_date || startDate || "");
@@ -130,6 +138,8 @@ export default function AgendaModule({
           .order("created_at", { ascending: false }),
       ]);
 
+      if (seq !== fetchSeqRef.current) return;
+
       let rawItems = agendaRes.data as unknown[] | null;
 
       if (agendaRes.error) {
@@ -154,6 +164,7 @@ export default function AgendaModule({
           .eq("event_id", eventId)
           .order("order_index", { ascending: true });
 
+        if (seq !== fetchSeqRef.current) return;
         if (legacyRes.error) throw legacyRes.error;
         rawItems = (legacyRes.data || []).map((d) => ({
           ...d,
@@ -181,49 +192,69 @@ export default function AgendaModule({
         setAllIdeas(ideasRes.data as BrainstormIdea[]);
       }
     } catch (err) {
-      toast({
-        variant: "error",
-        code: "AGENDA_LOAD_FAILED",
-        title: "Failed to load checklist",
-        description: formatAppError(err),
-      });
+      if (opts?.silent) {
+        console.warn("[AgendaModule] background refresh failed:", err);
+      } else {
+        toast({
+          variant: "error",
+          code: "AGENDA_LOAD_FAILED",
+          title: "Failed to load checklist",
+          description: formatAppError(err),
+        });
+      }
     } finally {
       setLoading(false);
     }
   }, [eventId, startDate, toast]);
 
+  const { scheduleRefresh } = useRealtimeRefresh(
+    (opts) => fetchAgenda(opts),
+    {
+      debounceMs: 220,
+      shouldDefer: () => activeMutationsRef.current > 0 || isDraggingRef.current,
+    }
+  );
+
   useEffect(() => {
     void Promise.resolve().then(() => fetchAgenda());
 
+    let hasSubscribedOnce = false;
     const channel = supabase
       .channel(`agenda-sync-${eventId}`)
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "agenda_items", filter: `event_id=eq.${eventId}` },
         () => {
-          fetchAgenda();
+          scheduleRefresh();
         }
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "brainstorm_ideas", filter: `event_id=eq.${eventId}` },
         () => {
-          fetchAgenda();
+          scheduleRefresh();
         }
       )
       .on(
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "events", filter: `id=eq.${eventId}` },
         () => {
-          fetchAgenda();
+          scheduleRefresh();
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          if (hasSubscribedOnce) {
+            scheduleRefresh();
+          }
+          hasSubscribedOnce = true;
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [eventId, fetchAgenda]);
+  }, [eventId, fetchAgenda, scheduleRefresh]);
 
   const updateAgendaDate = async (val: string) => {
     if (!canEdit) return;
@@ -245,6 +276,7 @@ export default function AgendaModule({
   };
 
   const handleDragEnd = async (event: DragEndEvent) => {
+    isDraggingRef.current = false;
     if (!canEdit || filterMode !== "all") return;
     const { active, over } = event;
 
@@ -256,21 +288,26 @@ export default function AgendaModule({
       const reordered = arrayMove(items, oldIndex, newIndex);
       setItems(reordered.map((item, index) => ({ ...item, order_index: index })));
 
-      const results = await Promise.all(
-        reordered.map((item, index) =>
-          supabase.from("agenda_items").update({ order_index: index }).eq("id", item.id)
-        )
-      );
+      activeMutationsRef.current += 1;
+      try {
+        const results = await Promise.all(
+          reordered.map((item, index) =>
+            supabase.from("agenda_items").update({ order_index: index }).eq("id", item.id)
+          )
+        );
 
-      const failed = results.find((r) => r.error);
-      if (failed?.error) {
-        toast({
-          variant: "error",
-          code: "REORDER_FAILED",
-          title: "Could not save new order",
-          description: formatAppError(failed.error),
-        });
-        fetchAgenda();
+        const failed = results.find((r) => r.error);
+        if (failed?.error) {
+          toast({
+            variant: "error",
+            code: "REORDER_FAILED",
+            title: "Could not save new order",
+            description: formatAppError(failed.error),
+          });
+          fetchAgenda();
+        }
+      } finally {
+        activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       }
     }
   };
@@ -357,6 +394,7 @@ export default function AgendaModule({
     const checkedItems = items.filter((i) => i.is_completed);
     if (checkedItems.length === 0) return;
 
+    activeMutationsRef.current += 1;
     setResettingChecks(true);
     const previous = items;
     setItems((prev) =>
@@ -394,6 +432,7 @@ export default function AgendaModule({
         description: formatAppError(err),
       });
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setResettingChecks(false);
     }
   };
@@ -500,13 +539,20 @@ export default function AgendaModule({
 
   const confirmClearChecklist = async () => {
     if (!canEdit || items.length === 0) return;
+    activeMutationsRef.current += 1;
     setClearingLoading(true);
     const previous = items;
     setItems([]);
 
-    const { error } = await supabase.from("agenda_items").delete().eq("event_id", eventId);
-    setClearingLoading(false);
-    setClearConfirmOpen(false);
+    let error: unknown = null;
+    try {
+      const res = await supabase.from("agenda_items").delete().eq("event_id", eventId);
+      error = res.error;
+    } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
+      setClearingLoading(false);
+      setClearConfirmOpen(false);
+    }
 
     if (error) {
       setItems(previous);
@@ -557,6 +603,7 @@ export default function AgendaModule({
 
   const handleAutoGenerateTop3 = async () => {
     if (!canEdit) return;
+    activeMutationsRef.current += 1;
     setAutoGenerating(true);
     try {
       const [{ data: ideaRows, error: ideaErr }, { data: voteRows, error: voteErr }] =
@@ -627,6 +674,7 @@ export default function AgendaModule({
         description: formatAppError(err),
       });
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setAutoGenerating(false);
     }
   };
@@ -919,6 +967,12 @@ export default function AgendaModule({
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
+            onDragStart={() => {
+              isDraggingRef.current = true;
+            }}
+            onDragCancel={() => {
+              isDraggingRef.current = false;
+            }}
             onDragEnd={handleDragEnd}
           >
             <SortableContext

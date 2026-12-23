@@ -5,6 +5,7 @@ import { supabase } from "@/utils/supabase";
 import { isSafeHttpUrl, sanitizeHttpUrl } from "@/utils/urlSafety";
 import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
+import { useRealtimeRefresh } from "@/hooks/useRealtimeRefresh";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { EmptyState } from "@/components/EmptyState";
 import { BrainstormContentSkeleton, UnfurlLoadingCard } from "@/components/TerminalSkeletons";
@@ -78,11 +79,23 @@ export default function BrainstormModule({
   const [undoStack, setUndoStack] = useState<IdeaUndoEntry[]>([]);
   const [isUndoing, setIsUndoing] = useState(false);
 
+  const fetchSeqRef = useRef(0);
+  const activeMutationsRef = useRef(0);
+
   const pushIdeaUndo = useCallback((entry: IdeaUndoEntry) => {
     setUndoStack((prev) => [...prev.slice(-24), entry]);
   }, []);
 
-  const fetchIdeas = useCallback(async () => {
+  const handleIdeaMutationStateChange = useCallback((active: boolean) => {
+    if (active) {
+      activeMutationsRef.current += 1;
+    } else {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
+    }
+  }, []);
+
+  const fetchIdeas = useCallback(async (opts?: { silent?: boolean }) => {
+    const seq = ++fetchSeqRef.current;
     try {
       const { data, error: ideasErr } = await supabase
         .from("brainstorm_ideas")
@@ -90,6 +103,7 @@ export default function BrainstormModule({
         .eq("event_id", eventId)
         .order("created_at", { ascending: false });
 
+      if (seq !== fetchSeqRef.current) return;
       if (ideasErr) throw ideasErr;
       if (data) setIdeas(data as BrainstormIdea[]);
 
@@ -98,47 +112,68 @@ export default function BrainstormModule({
           .from("idea_votes")
           .select("*")
           .eq("event_id", eventId);
+        if (seq !== fetchSeqRef.current) return;
         if (vData) setVotes(vData as IdeaVote[]);
       } catch (err) {
         console.log("Waiting for idea_votes table creation", err);
       }
     } catch (err) {
-      toast({
-        variant: "error",
-        code: "LOAD_IDEAS_FAILED",
-        title: "Failed to load brainstorm board",
-        description: formatAppError(err),
-      });
+      if (opts?.silent) {
+        console.warn("[BrainstormModule] background refresh failed:", err);
+      } else {
+        toast({
+          variant: "error",
+          code: "LOAD_IDEAS_FAILED",
+          title: "Failed to load brainstorm board",
+          description: formatAppError(err),
+        });
+      }
     } finally {
       setLoading(false);
     }
   }, [eventId, toast]);
 
+  const { scheduleRefresh } = useRealtimeRefresh(
+    (opts) => fetchIdeas(opts),
+    {
+      debounceMs: 220,
+      shouldDefer: () => activeMutationsRef.current > 0,
+    }
+  );
+
   useEffect(() => {
     void Promise.resolve().then(() => fetchIdeas());
 
+    let hasSubscribedOnce = false;
     const channel = supabase
       .channel(`brainstorm-sync-${eventId}`)
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "brainstorm_ideas", filter: `event_id=eq.${eventId}` },
         () => {
-          fetchIdeas();
+          scheduleRefresh();
         }
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "idea_votes", filter: `event_id=eq.${eventId}` },
         () => {
-          fetchIdeas();
+          scheduleRefresh();
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          if (hasSubscribedOnce) {
+            scheduleRefresh();
+          }
+          hasSubscribedOnce = true;
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [eventId, fetchIdeas]);
+  }, [eventId, fetchIdeas, scheduleRefresh]);
 
   const bordaStats = useMemo(() => {
     const validIds = new Set(ideas.map((i) => i.id));
@@ -210,6 +245,7 @@ export default function BrainstormModule({
   const submitAsPlainText = useCallback(
     async (text: string) => {
       if (!canContribute || !text.trim()) return;
+      activeMutationsRef.current += 1;
       setIsSubmitting(true);
       setError("");
       setFailedUnfurlText(null);
@@ -248,6 +284,7 @@ export default function BrainstormModule({
       } catch (err: unknown) {
         setError(formatAppError(err, "Failed to submit text idea."));
       } finally {
+        activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
         setIsSubmitting(false);
       }
     },
@@ -260,6 +297,7 @@ export default function BrainstormModule({
     const trimmed = inputValue.trim();
     if (!trimmed) return;
 
+    activeMutationsRef.current += 1;
     setIsSubmitting(true);
     setError("");
     setFailedUnfurlText(null);
@@ -356,6 +394,7 @@ export default function BrainstormModule({
     } catch (err: unknown) {
       setError(formatAppError(err, "Failed to submit idea."));
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setIsSubmitting(false);
       setIsUnfurling(false);
     }
@@ -368,12 +407,19 @@ export default function BrainstormModule({
       .filter((v) => v.idea_id === deletingIdea.id && v.participant_id === participantId)
       .map((v) => ({ ...v }));
 
+    activeMutationsRef.current += 1;
     setDeletingLoading(true);
-    const { error: delErr } = await supabase
-      .from("brainstorm_ideas")
-      .delete()
-      .eq("id", deletingIdea.id);
-    setDeletingLoading(false);
+    let delErr: unknown = null;
+    try {
+      const res = await supabase
+        .from("brainstorm_ideas")
+        .delete()
+        .eq("id", deletingIdea.id);
+      delErr = res.error;
+    } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
+      setDeletingLoading(false);
+    }
 
     if (delErr) {
       toast({
@@ -405,6 +451,7 @@ export default function BrainstormModule({
   const handleUndoIdea = useCallback(async () => {
     if (!canContribute || isUndoing || undoStack.length === 0) return;
     const entry = undoStack[undoStack.length - 1];
+    activeMutationsRef.current += 1;
     setIsUndoing(true);
     setUndoStack((prev) => prev.slice(0, -1));
 
@@ -504,6 +551,7 @@ export default function BrainstormModule({
         description: formatAppError(err),
       });
     } finally {
+      activeMutationsRef.current = Math.max(0, activeMutationsRef.current - 1);
       setIsUndoing(false);
     }
   }, [canContribute, isUndoing, undoStack, eventId, participantId, votes, ideas, fetchIdeas, toast]);
@@ -920,6 +968,7 @@ export default function BrainstormModule({
                   }}
                   myVotesSnapshot={votes.filter((v) => v.participant_id === participantId)}
                   onRequestDelete={(target) => setDeletingIdea(target)}
+                  onMutationStateChange={handleIdeaMutationStateChange}
                 />
               );
             })}
@@ -1085,6 +1134,7 @@ function IdeaCard({
   onVoteCommitted,
   myVotesSnapshot,
   onRequestDelete,
+  onMutationStateChange,
 }: {
   idea: BrainstormIdea;
   participantId: string;
@@ -1101,6 +1151,7 @@ function IdeaCard({
   onVoteCommitted: (previousMyVotes: IdeaVote[], label: string) => void;
   myVotesSnapshot: IdeaVote[];
   onRequestDelete: (idea: BrainstormIdea) => void;
+  onMutationStateChange?: (active: boolean) => void;
 }) {
   const { toast } = useToast();
   const [isEditing, setIsEditing] = useState(false);
@@ -1217,6 +1268,7 @@ function IdeaCard({
   const handleVote = async (rank: number) => {
     if (!canContribute) return;
     const prevSnapshot = myVotesSnapshot.map((v) => ({ ...v }));
+    onMutationStateChange?.(true);
     setIsSyncingVote(true);
     try {
       if (currentRank === rank || rank === 0) {
@@ -1257,6 +1309,7 @@ function IdeaCard({
         description: formatAppError(e),
       });
     } finally {
+      onMutationStateChange?.(false);
       setIsSyncingVote(false);
     }
   };

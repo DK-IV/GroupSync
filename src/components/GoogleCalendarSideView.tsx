@@ -578,9 +578,9 @@ export function GoogleCalendarSideView({
       </div>
 
       {/* Body */}
-      <div className="rounded-b-md overflow-x-clip md:overflow-hidden">
+      <div className="rounded-b-md overflow-x-clip">
         {activeSource === "google" && needsReconnect ? (
-          <div className="min-h-[380px] md:h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
+          <div className="min-h-[380px] md:min-h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
             <div className="w-11 h-11 rounded-full bg-secondary-container text-on-secondary-container flex items-center justify-center">
               <Calendar size={20} aria-hidden="true" />
             </div>
@@ -609,7 +609,7 @@ export function GoogleCalendarSideView({
             </button>
           </div>
         ) : activeSource === "icloud" && !icloudConnected ? (
-          <div className="min-h-[380px] md:h-[540px] px-gutter-lg py-gutter-lg md:overflow-y-auto flex flex-col items-center justify-center">
+          <div className="min-h-[380px] md:min-h-[540px] px-gutter-lg py-gutter-lg flex flex-col items-center justify-center">
             <form
               onSubmit={handleIcloudSubmit}
               className="w-full max-w-md bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md shadow-sm"
@@ -698,7 +698,7 @@ export function GoogleCalendarSideView({
             </form>
           </div>
         ) : activeSource === "ics" && !icsConnected ? (
-          <div className="min-h-[380px] md:h-[540px] px-gutter-lg py-gutter-lg md:overflow-y-auto flex flex-col items-center justify-center">
+          <div className="min-h-[380px] md:min-h-[540px] px-gutter-lg py-gutter-lg flex flex-col items-center justify-center">
             <div className="w-full max-w-md bg-surface-lowest border border-outline-variant rounded-md p-gutter-lg flex flex-col gap-gutter-md shadow-sm">
               <div>
                 <span className="font-mono text-mono-sm text-on-surface-variant">
@@ -777,7 +777,7 @@ export function GoogleCalendarSideView({
             </div>
           </div>
         ) : errorMessage ? (
-          <div className="min-h-[380px] md:h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
+          <div className="min-h-[380px] md:min-h-[540px] px-gutter-xl flex flex-col items-center justify-center text-center gap-gutter-md">
             <div className="w-11 h-11 rounded-full bg-status-busy-container text-on-status-busy-container flex items-center justify-center">
               <AlertCircle size={20} aria-hidden="true" />
             </div>
@@ -802,7 +802,7 @@ export function GoogleCalendarSideView({
             </button>
           </div>
         ) : loading ? (
-          <div className="min-h-[380px] md:h-[540px] p-gutter-md flex flex-col gap-gutter-sm">
+          <div className="min-h-[380px] md:min-h-[540px] p-gutter-md flex flex-col gap-gutter-sm">
             <div className="grid grid-cols-7 gap-gutter-xs">
               {days.map((d) => (
                 <div
@@ -828,12 +828,12 @@ export function GoogleCalendarSideView({
           <div
             ref={scrollRef}
             onScroll={onScroll}
-            className="md:h-[540px] md:overflow-y-auto md:overflow-x-auto md:overscroll-contain relative"
+            className="relative"
           >
             {/* Sticky Day Header */}
-            <div className="sticky top-[var(--room-header-h,0px)] md:top-0 z-20 bg-[#f1f6ff] dark:bg-[#0e192e] border-b border-blue-200/75 dark:border-blue-900/60 md:min-w-[520px]">
+            <div className="sticky top-[var(--room-header-h,0px)] z-20 bg-[#f1f6ff] dark:bg-[#0e192e] border-b border-blue-200/75 dark:border-blue-900/60">
               <div className="flex">
-                <div className="w-[48px] min-w-[48px] md:w-[64px] md:min-w-[64px] p-1 md:p-gutter-sm border-r border-blue-200/75 dark:border-blue-900/60 md:sticky md:left-0 bg-[#f1f6ff] dark:bg-[#0e192e] z-20 flex items-center justify-center">
+                <div className="w-[48px] min-w-[48px] md:w-[64px] md:min-w-[64px] p-1 md:p-gutter-sm border-r border-blue-200/75 dark:border-blue-900/60 bg-[#f1f6ff] dark:bg-[#0e192e] z-20 flex items-center justify-center">
                   <span className="font-mono text-[10px] md:text-mono-sm text-on-surface-variant">
                     {utcOffsetLabel}
                   </span>
@@ -864,7 +864,7 @@ export function GoogleCalendarSideView({
               {/* All-Day Events Strip (when present) */}
               {allDayEvents.length > 0 && (
                 <div className="flex border-t border-blue-200/70 dark:border-blue-900/50 bg-[#f5f8ff] dark:bg-[#0c1628]">
-                  <div className="w-[48px] min-w-[48px] md:w-[64px] md:min-w-[64px] px-1 py-1 border-r border-blue-200/70 dark:border-blue-900/50 md:sticky md:left-0 bg-[#f5f8ff] dark:bg-[#0c1628] z-20 flex items-center justify-center">
+                  <div className="w-[48px] min-w-[48px] md:w-[64px] md:min-w-[64px] px-1 py-1 border-r border-blue-200/70 dark:border-blue-900/50 bg-[#f5f8ff] dark:bg-[#0c1628] z-20 flex items-center justify-center">
                     <span className="font-mono text-[10px] text-on-surface-variant uppercase">
                       ALL DAY
                     </span>
@@ -926,7 +926,7 @@ export function GoogleCalendarSideView({
 
             {/* Empty Banner overlay (non-blocking) */}
             {events.length === 0 && (
-              <div className="sticky top-[62px] z-10 flex justify-center pointer-events-none pt-gutter-sm">
+              <div className="sticky top-[calc(var(--room-header-h,0px)+64px)] z-10 flex justify-center pointer-events-none pt-gutter-sm">
                 <div className="px-gutter-md py-gutter-xs rounded-full bg-surface-container border border-outline-variant font-mono text-mono-sm text-on-surface-variant shadow-sm">
                   {selectedCalendarIds.length === 0 && calendars.length > 0
                     ? "No calendars selected — choose calendars above"
@@ -935,9 +935,9 @@ export function GoogleCalendarSideView({
               </div>
             )}
 
-            {/* 24-Hour Scrollable Columns */}
-            <div className="flex md:min-w-[520px] bg-[#f8faff] dark:bg-[#0a1220]">
-              <div className="w-[48px] min-w-[48px] md:w-[64px] md:min-w-[64px] border-r border-blue-200/70 dark:border-blue-900/50 md:sticky md:left-0 bg-[#f5f8ff] dark:bg-[#0c1628] z-10">
+            {/* 24-Hour Columns (flows with main page scroll on all viewports) */}
+            <div className="flex bg-[#f8faff] dark:bg-[#0a1220]">
+              <div className="w-[48px] min-w-[48px] md:w-[64px] md:min-w-[64px] border-r border-blue-200/70 dark:border-blue-900/50 bg-[#f5f8ff] dark:bg-[#0c1628] z-10">
                 {hours.map((h) => (
                   <div
                     key={h}

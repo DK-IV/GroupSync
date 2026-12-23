@@ -7,6 +7,7 @@ import { supabase } from "@/utils/supabase";
 import { ensureUserProfile } from "@/utils/userProfile";
 import { formatAppError } from "@/utils/errorMessages";
 import { useToast } from "@/components/ToastProvider";
+import { useRealtimeRefresh } from "@/hooks/useRealtimeRefresh";
 import { EventRoomSkeleton } from "@/components/TerminalSkeletons";
 import { BackButton } from "@/components/BackButton";
 import { GuestIdentityMenu } from "@/components/GuestIdentityMenu";
@@ -64,8 +65,13 @@ export default function EventPlanningRoom() {
 
   // Title editing state
   const [isEditingTitle, setIsEditingTitle] = useState(false);
+  const isEditingTitleRef = useRef(false);
   const [editedTitle, setEditedTitle] = useState("");
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    isEditingTitleRef.current = isEditingTitle;
+  }, [isEditingTitle]);
 
   // Guest flow state
   const [showGuestPrompt, setShowGuestPrompt] = useState(false);
@@ -286,19 +292,57 @@ export default function EventPlanningRoom() {
     };
   }, [eventId, retryToken]);
 
+  const participantId = participant?.id ?? null;
+
+  const refreshRoomMeta = useCallback(async () => {
+    if (!participantId) return;
+    try {
+      const [{ data: evRow }, { data: partRow }] = await Promise.all([
+        supabase.from("events").select("*").eq("id", eventId).maybeSingle(),
+        supabase.from("participants").select("*").eq("id", participantId).maybeSingle(),
+      ]);
+
+      if (evRow) {
+        const updated = evRow as EventRecord;
+        setEventDetails((prev) => (prev ? { ...prev, ...updated } : updated));
+        if (updated.title && !isEditingTitleRef.current) {
+          setEditedTitle(updated.title);
+        }
+      }
+
+      if (partRow) {
+        const updated = partRow as ParticipantRecord;
+        setParticipant((prev) => (prev ? { ...prev, ...updated } : updated));
+      }
+    } catch (err) {
+      console.warn("[EventPlanningRoom] background metadata refresh failed:", err);
+    }
+  }, [eventId, participantId]);
+
+  const { scheduleRefresh: scheduleRoomMetaRefresh } = useRealtimeRefresh(
+    refreshRoomMeta,
+    {
+      debounceMs: 250,
+      enabled: Boolean(participantId),
+    }
+  );
+
   // Realtime listener for event settings and current participant permission level
   useEffect(() => {
-    if (!participant?.id) return;
+    if (!participantId) return;
 
+    let hasSubscribedOnce = false;
     const channel = supabase
-      .channel(`room-meta-${eventId}-${participant.id}`)
+      .channel(`room-meta-${eventId}-${participantId}`)
       .on(
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "events", filter: `id=eq.${eventId}` },
         (payload) => {
           const updated = payload.new as EventRecord;
           setEventDetails((prev) => (prev ? { ...prev, ...updated } : updated));
-          if (updated.title) setEditedTitle(updated.title);
+          if (updated.title && !isEditingTitleRef.current) {
+            setEditedTitle(updated.title);
+          }
         }
       )
       .on(
@@ -307,19 +351,26 @@ export default function EventPlanningRoom() {
           event: "UPDATE",
           schema: "public",
           table: "participants",
-          filter: `id=eq.${participant.id}`,
+          filter: `id=eq.${participantId}`,
         },
         (payload) => {
           const updated = payload.new as ParticipantRecord;
           setParticipant((prev) => (prev ? { ...prev, ...updated } : updated));
         }
       )
-      .subscribe();
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          if (hasSubscribedOnce) {
+            scheduleRoomMetaRefresh();
+          }
+          hasSubscribedOnce = true;
+        }
+      });
 
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [eventId, participant?.id]);
+  }, [eventId, participantId, scheduleRoomMetaRefresh]);
 
   const joinAsGuest = async (nameToUse: string, pinToUse: string) => {
     setGuestError(null);
