@@ -243,6 +243,7 @@ export default function CommunalCalendar({
   const submittedPrefKey = `groupsync_submitted_${eventId}_${participantId}`;
   const hasInitializedModeRef = useRef(false);
   const hasSubmittedColumnRef = useRef(true);
+  const prevRemoteSubmittedRef = useRef<boolean | null>(null);
   const fetchSeqRef = useRef(0);
   const activeMutationsRef = useRef(0);
   const presenceChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
@@ -1819,8 +1820,9 @@ export default function CommunalCalendar({
 
       if (seq !== fetchSeqRef.current) return;
 
+      const dbTracksSubmission = hasSubmittedColumnRef.current;
       let savedLocalSub: string | null = null;
-      if (typeof window !== "undefined") {
+      if (!dbTracksSubmission && typeof window !== "undefined") {
         savedLocalSub = window.localStorage.getItem(submittedPrefKey);
       }
 
@@ -1831,10 +1833,11 @@ export default function CommunalCalendar({
           const uName = Array.isArray(u) ? u[0]?.display_name : u?.display_name;
           const name = uName || r.guest_name || "Participant";
           if (r.id === participantId) myName = name;
-          const submittedAt =
-            r.availability_submitted_at ??
-            (r.id === participantId ? savedLocalSub : null) ??
-            null;
+          const submittedAt = dbTracksSubmission
+            ? r.availability_submitted_at ?? null
+            : r.availability_submitted_at ??
+              (r.id === participantId ? savedLocalSub : null) ??
+              null;
           const rawStatus = r.availability_status;
           const availabilityStatus: AvailabilityStatus =
             rawStatus === "submitted" || rawStatus === "editing" || rawStatus === "not_submitted"
@@ -1855,16 +1858,45 @@ export default function CommunalCalendar({
         setRoster(mappedRoster);
         setLocalUserName(`${myName} (You)`);
         const myRow = mappedRoster.find((m) => m.id === participantId);
-        const mySubmittedAt = myRow?.availability_submitted_at || savedLocalSub || null;
-        const myIsSubmitted =
-          myRow?.availability_status === "submitted" || Boolean(mySubmittedAt);
+        const myIsSubmitted = dbTracksSubmission
+          ? Boolean(myRow?.availability_status === "submitted" || myRow?.availability_submitted_at)
+          : Boolean(savedLocalSub);
+        const mySubmittedAt = myIsSubmitted
+          ? myRow?.availability_submitted_at ?? (dbTracksSubmission ? null : savedLocalSub)
+          : null;
         setLocalSubmittedAt(mySubmittedAt);
+
+        if (dbTracksSubmission && typeof window !== "undefined") {
+          if (myIsSubmitted && mySubmittedAt) {
+            window.localStorage.setItem(submittedPrefKey, mySubmittedAt);
+          } else {
+            window.localStorage.removeItem(submittedPrefKey);
+          }
+        }
+
+        const nextEditMode = Boolean(canEdit && !myIsSubmitted);
         if (!hasInitializedModeRef.current) {
           hasInitializedModeRef.current = true;
-          setIsEditMode(Boolean(canEdit && !myIsSubmitted));
+          prevRemoteSubmittedRef.current = myIsSubmitted;
+          setIsEditMode(nextEditMode);
+        } else if (
+          dbTracksSubmission &&
+          activeMutationsRef.current === 0 &&
+          prevRemoteSubmittedRef.current !== myIsSubmitted
+        ) {
+          prevRemoteSubmittedRef.current = myIsSubmitted;
+          setIsEditMode(nextEditMode);
+          if (!nextEditMode) {
+            setIsModalOpen(false);
+          } else {
+            setInspectedSlot(null);
+            setSelectedSlotKey(null);
+            setSubmitBanner(null);
+          }
         }
       } else if (!hasInitializedModeRef.current) {
         hasInitializedModeRef.current = true;
+        prevRemoteSubmittedRef.current = Boolean(savedLocalSub);
         setIsEditMode(Boolean(canEdit && !savedLocalSub));
       }
 
@@ -1924,6 +1956,11 @@ export default function CommunalCalendar({
         touchState.current.phase !== "idle",
     }
   );
+
+  useEffect(() => {
+    hasInitializedModeRef.current = false;
+    prevRemoteSubmittedRef.current = null;
+  }, [eventId, participantId]);
 
   useEffect(() => {
     void Promise.resolve().then(() => fetchCalendarData());
@@ -2462,11 +2499,19 @@ export default function CommunalCalendar({
           submittedIso = legacyRes.data[0].availability_submitted_at as string;
         } else if (
           legacyRes.error &&
-          legacyRes.error.code !== "PGRST202" &&
-          !(legacyRes.error.message || "")
-            .toLowerCase()
-            .includes("set_participant_availability_submitted")
+          (legacyRes.error.code === "PGRST202" ||
+            (legacyRes.error.message || "")
+              .toLowerCase()
+              .includes("set_participant_availability_submitted"))
         ) {
+          toast({
+            variant: "warning",
+            code: "MIGRATION_REQUIRED",
+            title: "Local submit only — SQL migration needed",
+            description:
+              "Run supabase_calendar_submission_migration.sql in Supabase SQL Editor so Submitted status syncs across devices and to everyone in the roster.",
+          });
+        } else if (legacyRes.error) {
           toast({
             variant: "warning",
             code: "ROSTER_SYNC",
@@ -2489,6 +2534,7 @@ export default function CommunalCalendar({
         });
       }
 
+      prevRemoteSubmittedRef.current = true;
       setLocalSubmittedAt(submittedIso);
       if (typeof window !== "undefined") {
         window.localStorage.setItem(submittedPrefKey, submittedIso);
@@ -2562,13 +2608,35 @@ export default function CommunalCalendar({
           .includes("set_participant_availability_status");
 
       if (isMissingStatusRpc) {
-        await supabase.rpc("set_participant_availability_submitted", {
+        const legacyRes = await supabase.rpc("set_participant_availability_submitted", {
           p_event_id: eventId,
           p_participant_id: participantId,
           p_submitted: false,
         });
+        if (legacyRes.error) {
+          toast({
+            variant: "warning",
+            code: "ROSTER_SYNC",
+            title: "Could not sync unsubmit status",
+            description: formatAppError(
+              legacyRes.error,
+              "Run supabase_calendar_submission_migration.sql in Supabase SQL Editor to sync status across devices."
+            ),
+          });
+        }
+      } else if (statusRes.error) {
+        toast({
+          variant: "warning",
+          code: "ROSTER_SYNC",
+          title: "Could not sync unsubmit status",
+          description: formatAppError(
+            statusRes.error,
+            "Could not update your status to Editing on the server roster."
+          ),
+        });
       }
 
+      prevRemoteSubmittedRef.current = false;
       setLocalSubmittedAt(null);
       if (typeof window !== "undefined") {
         window.localStorage.removeItem(submittedPrefKey);
@@ -3356,6 +3424,7 @@ export default function CommunalCalendar({
     });
 
     const openSlotDetails = (startIdx: number, endIdx: number, data: ConsensusSlotData) => {
+      if (effectiveCanEdit) return;
       const slotKey = `${dateIso}:${startIdx}:${endIdx}`;
       setSelectedSlotKey(slotKey);
       setInspectedSlot({
@@ -3561,11 +3630,13 @@ export default function CommunalCalendar({
                 }`
               : "border border-transparent";
 
+            const isInteractiveBlock = !effectiveCanEdit || hasLocal;
+
             const activateBlock = (e: React.SyntheticEvent) => {
               e.stopPropagation();
               if (effectiveCanEdit && data.localBlock) {
                 openLocalBlockEditor(data.localBlock, startMins, endMins);
-              } else {
+              } else if (!effectiveCanEdit) {
                 openSlotDetails(vb.startIdx, vb.endIdx, data);
               }
             };
@@ -3596,21 +3667,15 @@ export default function CommunalCalendar({
                 ? "slot-pattern-busy"
                 : "";
 
-            return (
-              <button
-                key={slotKey}
-                type="button"
-                className={`event-piece absolute left-[3px] right-[3px] rounded-sm px-1.5 py-0.5 text-left transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:z-[7] hover:ring-2 hover:ring-primary/60 hover:z-[5] cursor-pointer overflow-hidden flex flex-col justify-between ${toneCls} ${patternCls} ${borderClasses}`}
-                style={{
-                  top: `${top}px`,
-                  height: `${Math.max(15, height)}px`,
-                  zIndex: isSelected ? 6 : 2,
-                  background: slotBg,
-                }}
-                onClick={activateBlock}
-                title={tooltipLines.join("\n")}
-                aria-label={ariaLabel}
-              >
+            const blockStyle = {
+              top: `${top}px`,
+              height: `${Math.max(15, height)}px`,
+              zIndex: isSelected ? 6 : 2,
+              background: slotBg,
+            };
+
+            const blockContent = (
+              <>
                 <div className="relative z-[1] flex items-center justify-between gap-1 min-w-0 leading-none w-full">
                   <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold tabular-nums shrink-0">
                     <TierIcon size={12} aria-hidden="true" />
@@ -3643,6 +3708,33 @@ export default function CommunalCalendar({
                     )}
                   </div>
                 )}
+              </>
+            );
+
+            if (!isInteractiveBlock) {
+              return (
+                <div
+                  key={slotKey}
+                  className={`pointer-events-none absolute left-[3px] right-[3px] rounded-sm px-1.5 py-0.5 text-left overflow-hidden flex flex-col justify-between ${toneCls} ${patternCls} ${borderClasses}`}
+                  style={blockStyle}
+                  aria-hidden="true"
+                >
+                  {blockContent}
+                </div>
+              );
+            }
+
+            return (
+              <button
+                key={slotKey}
+                type="button"
+                className={`event-piece absolute left-[3px] right-[3px] rounded-sm px-1.5 py-0.5 text-left transition-shadow focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:z-[7] hover:ring-2 hover:ring-primary/60 hover:z-[5] cursor-pointer overflow-hidden flex flex-col justify-between ${toneCls} ${patternCls} ${borderClasses}`}
+                style={blockStyle}
+                onClick={activateBlock}
+                title={tooltipLines.join("\n")}
+                aria-label={ariaLabel}
+              >
+                {blockContent}
               </button>
             );
           })
@@ -3715,22 +3807,38 @@ export default function CommunalCalendar({
                       ? "border border-transparent border-l-2 border-l-primary ring-1 ring-inset ring-primary/45"
                       : "border border-transparent";
 
+                    const isInteractiveBlock = !effectiveCanEdit || isMeLane;
+                    const laneStyle = {
+                      top: `${top}px`,
+                      height: `${Math.max(15, height)}px`,
+                      zIndex: isSelected ? 6 : 2,
+                      background: laneMeta.bg,
+                    };
+
+                    if (!isInteractiveBlock) {
+                      return (
+                        <div
+                          key={`${member.id}-${grp.startIdx}-${grp.block.id}`}
+                          className={`pointer-events-none absolute left-[1px] right-[1px] rounded-sm flex items-start justify-center pt-0.5 overflow-hidden ${laneMeta.cls} ${borderCls}`}
+                          style={laneStyle}
+                          aria-hidden="true"
+                        >
+                          <LaneIcon size={11} className="relative z-[1]" aria-hidden="true" />
+                        </div>
+                      );
+                    }
+
                     return (
                       <button
                         key={`${member.id}-${grp.startIdx}-${grp.block.id}`}
                         type="button"
                         className={`event-piece absolute left-[1px] right-[1px] rounded-sm flex items-start justify-center pt-0.5 hover:ring-2 hover:ring-primary/60 hover:z-[5] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:z-[7] cursor-pointer overflow-hidden ${laneMeta.cls} ${borderCls}`}
-                        style={{
-                          top: `${top}px`,
-                          height: `${Math.max(15, height)}px`,
-                          zIndex: isSelected ? 6 : 2,
-                          background: laneMeta.bg,
-                        }}
+                        style={laneStyle}
                         onClick={(e) => {
                           e.stopPropagation();
                           if (effectiveCanEdit && isMeLane) {
                             openLocalBlockEditor(grp.block, startMins, endMins);
-                          } else {
+                          } else if (!effectiveCanEdit) {
                             openSlotDetails(grp.startIdx, grp.endIdx, slots[grp.startIdx]);
                           }
                         }}
@@ -5005,7 +5113,7 @@ export default function CommunalCalendar({
 
       {/* Read-Only Slot Details Drawer (View Mode) */}
       <SlotDetailsDrawer
-        slot={inspectedSlot}
+        slot={effectiveCanEdit ? null : inspectedSlot}
         timeZoneLabel={utcOffsetLabel}
         timeFormat={timeFormat}
         canEdit={canEdit}
